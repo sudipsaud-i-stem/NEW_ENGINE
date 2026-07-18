@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 .venv/
 vton_local_test/.venv/
+vton_local_test/OOTDiffusion/
 
 # Generated inference data and results
 cache/

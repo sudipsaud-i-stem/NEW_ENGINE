@@ -124,4 +124,31 @@ Models are auto-downloaded on first run:
 The generated masks are ready for IDM-VTON:
 - `final_mask.npy` (also saved as `editable_mask.npy`) -> inpaint mask
 - `person.jpg` + `garment.jpg` + `final_mask.npy` -> IDM-VTON input
+## Stage 4: OOTDiffusion generation
+
+OOTDiffusion has been cloned to `vton_local_test/OOTDiffusion`. Its supported
+CLI generates its own OpenPose/human-parsing mask; it **does not consume** this
+project's `final_mask.npy`. The Stage 3 mask is therefore retained for an
+IDM-VTON-style inpainting backend rather than passed to OOTDiffusion unused.
+
+Before running Stage 4, download OOTDiffusion's `ootd`, `humanparsing`,
+`openpose`, and `clip-vit-large-patch14` checkpoints into
+`vton_local_test/OOTDiffusion/checkpoints/`, and install the exact upstream
+runtime in a separate compatible environment. The upstream project has only
+been tested on Linux; its dependencies have not been installed into this
+project's 6 GB CUDA environment.
+
+Run its supported interface with the guarded launcher:
+
+```bash
+python run_ootdiffusion.py \
+  --person inputs/person1.png \
+  --garment inputs/garment2.png \
+  --category upper \
+  --output output/ootdiffusion
+```
+
+Use `--model-type hd --category upper` for the VITON-HD upper-body model. Use
+`--model-type dc` with `upper`, `lower`, or `dress` for Dress Code.
+
 # NEW_ENGINE
