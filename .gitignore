@@ -1,0 +1,22 @@
+# Python bytecode and local environments
+__pycache__/
+*.py[cod]
+.venv/
+vton_local_test/.venv/
+
+# Generated inference data and results
+cache/
+output/
+models/
+
+# Local test/source images; do not publish personal or licensed assets by default
+inputs/
+
+# Editor and OS files
+.vscode/
+.zed/
+.DS_Store
+Thumbs.db
+
+# Windows null-device artifact
+nul
