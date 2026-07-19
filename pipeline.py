@@ -58,6 +58,14 @@ class VTONPipeline:
         if save_visualizations:
             garment_vis_dir = os.path.join(output_dir, "stage2_garment")
             self.garment_extractor.visualize_all(garment_results, garment_vis_dir)
+            # Machine-readable attrs for glamtech hybrid handoff / analysis UI.
+            try:
+                import json
+                attrs_path = os.path.join(garment_vis_dir, "attributes.json")
+                with open(attrs_path, "w", encoding="utf-8") as f:
+                    json.dump(garment_results.get("attributes") or {}, f, indent=2, default=str)
+            except Exception as e:
+                log(f"  Warning: could not save attributes.json: {e}")
         self.garment_extractor.unload_all()
         # STAGE 3
         log("\n" + "=" * 70)

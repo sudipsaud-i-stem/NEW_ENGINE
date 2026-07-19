@@ -1,6 +1,6 @@
 """Stage 2: Garment Image Understanding - Extracts garment mask and attributes."""
 import os
-import urllib.request
+import re
 from typing import Any, Dict, Optional
 
 import cv2
@@ -33,38 +33,38 @@ from utils import (
 
 
 class GarmentSegmenter:
-    """Foreground garment segmentation using a conservative GrabCut refinement.
+    """BiRefNet garment segmentation with rembg/GrabCut fallbacks.
 
-    SAM2 weights alone are not executable: the SAM2 package and a prompted
-    predictor are required.  Until that integration is provided, this explicit
-    fallback is used rather than claiming model-backed segmentation.
+    BiRefNet is a high-resolution dichotomous segmentation model that reliably
+    separates pale/white garments from white studio backgrounds where border
+    color statistics (GrabCut prior) collapse.
     """
 
     def __init__(self, device: str = DEVICE):
         self.device = device
         self.model: Any | None = None
-        self.model_path = GARMENT_MODELS["sam2"]["path"]
+        self.model_name = GARMENT_MODELS.get("birefnet", {}).get(
+            "model_name", "ZhengPeng7/BiRefNet"
+        )
         self.use_fallback = False
 
-    def _download_model(self) -> None:
-        if os.path.exists(self.model_path):
-            return
-        log("Downloading SAM2 model...")
-        ensure_dir(os.path.dirname(self.model_path))
-        url = GARMENT_MODELS["sam2"]["url"]
-        try:
-            urllib.request.urlretrieve(url, self.model_path)
-            log("SAM2 model downloaded")
-        except Exception as exc:
-            log(f"Error downloading SAM2: {exc}")
-            self.use_fallback = True
-
     def load(self) -> "GarmentSegmenter":
-        self._download_model()
-        # A real SAM2 integration is not present in this repo yet; use the
-        # stronger fallback instead of pretending to run the downloaded weight.
-        log("Using enhanced GrabCut fallback segmentation")
-        self.use_fallback = True
+        if self.model is not None or self.use_fallback:
+            return self
+        try:
+            from transformers import AutoModelForImageSegmentation
+
+            log(f"Loading BiRefNet garment segmenter: {self.model_name}")
+            self.model = AutoModelForImageSegmentation.from_pretrained(
+                self.model_name,
+                trust_remote_code=True,
+            )
+            self.model.to(self.device).eval()
+            log("BiRefNet garment segmenter loaded")
+        except Exception as exc:
+            log(f"BiRefNet unavailable ({exc}); enabling fallback segmentation")
+            self.model = None
+            self.use_fallback = True
         return self
 
     def unload(self) -> None:
@@ -216,30 +216,90 @@ class GarmentSegmenter:
         garment_mask = self._select_primary_component(garment_mask)
         return ((garment_mask > 0).astype(np.uint8) * 255)
 
-    def segment(self, image: np.ndarray) -> np.ndarray:
-        if self.model is None and not self.use_fallback:
-            self.load()
-        if self.use_fallback or self.model is None:
-            log("Using fallback segmentation")
-            return self._fallback_segment(image)
-
+    def _birefnet_segment(self, image: np.ndarray) -> np.ndarray:
+        """Run BiRefNet at its native high-resolution inference size."""
         h, w = image.shape[:2]
-        img_resized = resize_image(image, (384, 384))
-        img_tensor = normalize_image(img_resized)
-        img_tensor = (
-            torch.from_numpy(img_tensor)
+        resized = resize_image(image, (1024, 1024))
+        tensor = normalize_image(resized)
+        tensor = (
+            torch.from_numpy(tensor)
             .permute(2, 0, 1)
             .unsqueeze(0)
             .float()
             .to(self.device)
         )
-        with torch.no_grad():
-            output = self.model(img_tensor)
-            output = torch.nn.functional.interpolate(
-                output, size=(h, w), mode="bilinear", align_corners=False
-            )
-            mask = (output.squeeze().cpu().numpy() > 0.5).astype(np.uint8) * 255
-        return morphological_smooth(mask, blur_radius=11)
+        with torch.inference_mode():
+            output = self.model(tensor)
+
+        if isinstance(output, dict):
+            pred = output.get("logits")
+            if pred is None:
+                pred = next(reversed(output.values()))
+        elif hasattr(output, "logits"):
+            pred = output.logits
+        else:
+            pred = output[-1] if isinstance(output, (tuple, list)) else output
+        while isinstance(pred, (tuple, list)):
+            pred = pred[-1]
+        if pred.ndim == 3:
+            pred = pred.unsqueeze(1)
+        pred = torch.nn.functional.interpolate(
+            pred, size=(h, w), mode="bilinear", align_corners=False
+        )
+        alpha = torch.sigmoid(pred)[0, 0].float().cpu().numpy()
+        del tensor, output, pred
+
+        # A moderately permissive threshold preserves pale hems/sleeves against
+        # white catalog backgrounds. Remove only tiny detached noise.
+        mask = (alpha >= 0.35).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(
+            mask,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+            iterations=1,
+        )
+        mask = self._select_primary_component(mask)
+        coverage = float(np.count_nonzero(mask)) / max(float(mask.size), 1.0)
+        if not 0.01 <= coverage <= 0.92:
+            raise RuntimeError(f"implausible BiRefNet coverage {coverage:.3f}")
+        log(f"Using BiRefNet garment segmentation (coverage={coverage:.3f})")
+        return mask
+
+    def segment(self, image: np.ndarray) -> np.ndarray:
+        if self.model is None and not self.use_fallback:
+            self.load()
+        if self.model is not None:
+            try:
+                return self._birefnet_segment(image)
+            except Exception as exc:
+                log(f"BiRefNet inference failed ({exc}); trying rembg")
+
+        # rembg is substantially more reliable than a center-biased GrabCut
+        # prior for catalog shots with long sleeves, pale cloth, or shadows.
+        try:
+            from PIL import Image as PILImage
+            from rembg import remove
+
+            removed = remove(PILImage.fromarray(image), only_mask=True)
+            mask = np.array(removed.convert("L"))
+            mask = ((mask > 127).astype(np.uint8) * 255)
+            coverage = float(np.count_nonzero(mask)) / max(float(mask.size), 1.0)
+            if 0.01 <= coverage <= 0.90:
+                mask = self._select_primary_component(mask)
+                mask = cv2.morphologyEx(
+                    mask,
+                    cv2.MORPH_CLOSE,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                    iterations=1,
+                )
+                log(f"Using rembg garment segmentation (coverage={coverage:.3f})")
+                return ((mask > 0).astype(np.uint8) * 255)
+            log(f"rembg mask rejected (coverage={coverage:.3f}); using GrabCut")
+        except Exception as exc:
+            log(f"rembg unavailable/failed ({exc}); using GrabCut")
+
+        log("Using fallback segmentation")
+        return self._fallback_segment(image)
 
     def extract_garment(self, image: np.ndarray, mask: np.ndarray) -> np.ndarray:
         garment = image.copy()
@@ -416,9 +476,9 @@ class GarmentAttributeExtractor:
             return "sleeveless"
         # The measured reach includes the shoulder seam; on flat product shots
         # a conventional short sleeve commonly occupies 35–50% of the bbox.
-        if sleeve_reach < 0.48:
+        if sleeve_reach < 0.62:
             return "short"
-        if sleeve_reach < 0.72:
+        if sleeve_reach < 0.82:
             return "half"
         return "full"
 
@@ -560,7 +620,9 @@ class GarmentAttributeExtractor:
         try:
             from PIL import Image as PILImage
 
-            pil_image = PILImage.fromarray(image)
+            caption_image = np.full_like(image, 128)
+            caption_image[mask > 0] = image[mask > 0]
+            pil_image = PILImage.fromarray(caption_image)
             prompt = "<DETAILED_CAPTION>"
             inputs = self.processor(
                 text=prompt, images=pil_image, return_tensors="pt"
@@ -584,26 +646,64 @@ class GarmentAttributeExtractor:
             attributes = self._parse_caption(caption)
             attributes["caption"] = caption
             attributes["confidence"] = "high"
+            # Florence often omits sleeve words ("bomber jacket") — fill from shape.
+            if attributes.get("sleeve") in {None, "", "unknown"}:
+                shape_attrs = self._fallback_attributes(image, mask)
+                attributes["sleeve"] = shape_attrs.get("sleeve", "unknown")
+                attributes["sleeve_source"] = "shape_fallback"
+            attributes = self._apply_category_sleeve_priors(attributes, caption)
             return attributes
         except Exception as exc:
             log(f"Florence-2 inference failed: {exc}")
             return self._fallback_attributes(image, mask)
 
+    def _apply_category_sleeve_priors(self, attributes: Dict[str, Any], caption: str = "") -> Dict[str, Any]:
+        """Bomber/varsity/hoodie/coat → full sleeve when caption doesn't say short."""
+        cat = (attributes.get("category") or "").lower()
+        sleeve = (attributes.get("sleeve") or "unknown").lower()
+        text = f"{caption} {cat}".lower()
+        short_cues = ("short sleeve", "sleeveless", "tank", "cap sleeve", "half sleeve")
+        full_cues = (
+            "bomber", "varsity", "hoodie", "sweatshirt", "puffer", "parka",
+            "windbreaker", "trench", "blazer", "overcoat", "long sleeve", "full sleeve",
+        )
+        if any(c in text for c in short_cues):
+            if "sleeveless" in text or "tank" in text:
+                attributes["sleeve"] = "sleeveless"
+            elif "half" in text:
+                attributes["sleeve"] = "half"
+            else:
+                attributes["sleeve"] = "short"
+            return attributes
+        if cat in {"jacket", "coat", "hoodie", "sweater"} or any(c in text for c in full_cues):
+            if sleeve in {"", "unknown", "none"}:
+                attributes["sleeve"] = "full"
+                attributes["sleeve_source"] = attributes.get("sleeve_source") or "category_prior"
+        return attributes
+
     def _parse_caption(self, caption: str) -> Dict[str, Any]:
         caption_lower = caption.lower()
 
         category = "unknown"
+        # Specific outerwear terms must win over generic words such as "shirt"
+        # that Florence may also include in a detailed caption.
         category_aliases = {
+            "windbreaker": "jacket",
+            "bomber": "jacket",
+            "varsity": "jacket",
+            "blazer": "jacket",
+            "hoodie": "hoodie",
+            "sweatshirt": "sweater",
+            "sweater": "sweater",
+            "jacket": "jacket",
+            "overcoat": "coat",
+            "coat": "coat",
             "t-shirt": "tshirt",
             "tee shirt": "tshirt",
             "tee": "tshirt",
             "shirt": "shirt",
             "top": "top",
             "blouse": "blouse",
-            "hoodie": "hoodie",
-            "sweater": "sweater",
-            "jacket": "jacket",
-            "coat": "coat",
             "dress": "dress",
             "gown": "dress",
             "pants": "pants",
@@ -629,12 +729,22 @@ class GarmentAttributeExtractor:
             "cap sleeve": "short",
             "short sleeve": "short",
             "short-sleeve": "short",
+            "short sleeved": "short",
             "half sleeve": "half",
+            "half-sleeve": "half",
             "three quarter": "three_quarter",
             "three-quarter": "three_quarter",
             "full sleeve": "full",
             "long sleeve": "full",
             "long-sleeve": "full",
+            "long sleeved": "full",
+            "bomber": "full",
+            "varsity": "full",
+            "hoodie": "full",
+            "puffer": "full",
+            "parka": "full",
+            "blazer": "full",
+            "windbreaker": "full",
         }
         for alias, normalized in sleeve_aliases.items():
             if alias in caption_lower:
@@ -656,9 +766,15 @@ class GarmentAttributeExtractor:
             "collared": "collar",
             "collar": "collar",
             "turtleneck": "turtle",
+            "high neck": "high",
+            "mock neck": "high",
+            "funnel neck": "high",
             "scoop neck": "scoop",
             "boat neck": "boat",
             "halter": "halter",
+            "bomber": "high",
+            "varsity": "high",
+            "hoodie": "high",
         }
         for alias, normalized in neck_aliases.items():
             if alias in caption_lower:
@@ -671,6 +787,11 @@ class GarmentAttributeExtractor:
                     break
 
         length = "unknown"
+        length_text = re.sub(
+            r"\b(?:short|long|full|half|three[- ]quarter)\s*[- ]?(?:sleeves?|sleeved)\b",
+            "",
+            caption_lower,
+        )
         length_keywords = {
             "cropped": "crop",
             "crop": "crop",
@@ -682,7 +803,7 @@ class GarmentAttributeExtractor:
             "short": "short",
         }
         for keyword, normalized in length_keywords.items():
-            if keyword in caption_lower:
+            if keyword in length_text:
                 length = normalized
                 break
 
@@ -725,12 +846,43 @@ class GarmentExtractor:
         log("All models unloaded")
         print_gpu_status()
 
+    @staticmethod
+    def _load_letterboxed(image_path: str) -> np.ndarray:
+        """Load the garment preserving aspect ratio (letterbox, no stretch).
+
+        Plain resize to GARMENT_IMAGE_SIZE distorts prints/logos and shifts
+        their apparent position. Padding uses the median border color so pale
+        garments on white backgrounds keep a coherent background for
+        segmentation.
+        """
+        img = load_image(image_path)
+        target_w, target_h = GARMENT_IMAGE_SIZE
+        h, w = img.shape[:2]
+        scale = min(target_w / w, target_h / h)
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
+
+        border = np.concatenate(
+            [
+                img[0, :, :], img[-1, :, :],
+                img[:, 0, :], img[:, -1, :],
+            ],
+            axis=0,
+        )
+        pad_color = np.median(border, axis=0).astype(np.uint8)
+        canvas = np.full((target_h, target_w, 3), pad_color, dtype=np.uint8)
+        y0 = (target_h - new_h) // 2
+        x0 = (target_w - new_w) // 2
+        canvas[y0:y0 + new_h, x0:x0 + new_w] = resized
+        return canvas
+
     def extract(self, image_path: str, use_cache: bool = True) -> Dict[str, Any]:
         log("\n" + "=" * 60)
         log("STAGE 2: Garment Extraction")
         log("=" * 60)
         log(f"Image: {image_path}")
-        image = load_image(image_path, size=GARMENT_IMAGE_SIZE)
+        image = self._load_letterboxed(image_path)
         img_hash = get_image_hash(image)
         cache_key = f"garment_{GARMENT_CACHE_VERSION}_{img_hash}"
         if use_cache:

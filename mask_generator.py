@@ -1,9 +1,13 @@
-"""Stage 3: Smart Dynamic Mask Generator"""
+"""Stage 3: Smart Dynamic Mask Generator
+
+Editable region follows the *garment* sleeve length — not the person's current
+clothing. Full-sleeve garment → paint over exposed arms too.
+"""
 import cv2
 import numpy as np
 import os
 
-from config import PROTECTED_LABELS
+from config import PROTECTED_LABELS, HIGH_NECK_TYPES
 from utils import log, save_image, morphological_smooth, ensure_dir
 
 
@@ -16,11 +20,75 @@ class SmartMaskGenerator:
         # An image-only object heuristic can easily mistake a printed graphic,
         # fold, or shadow for a phone. Keep it opt-in until a detector is used.
         self.enable_object_protection = False
+        # Proximal fraction of shoulder→wrist that is EDITABLE for this sleeve.
         self.arm_cutoff_ratios = {
-            'sleeveless': 0.0, 'short': 0.18, 'half': 0.32,
-            'three_quarter': 0.55, 'full': 1.0, 'long': 1.0, 'unknown': 0.0
+            'sleeveless': 0.0, 'short': 0.22, 'half': 0.38,
+            'three_quarter': 0.62, 'full': 1.0, 'long': 1.0, 'unknown': 0.22
         }
         self.lower_categories = {"pants", "trousers", "jeans", "shorts", "skirt", "lower_body", "bottom"}
+        self.outerwear = {"jacket", "coat", "hoodie", "sweater"}
+
+    def _normalize_attrs(self, garment_attrs):
+        if isinstance(garment_attrs, np.ndarray):
+            garment_attrs = garment_attrs.item() if garment_attrs.ndim == 0 else None
+        attrs = dict(garment_attrs or {})
+        category = (attrs.get("category") or "unknown").lower().strip()
+        sleeve = (attrs.get("sleeve") or "unknown").lower().strip()
+        neck = (attrs.get("neck") or "unknown").lower().strip()
+        if sleeve in {"", "unknown", "none"}:
+            sleeve = "full" if category in self.outerwear else "short"
+        if sleeve == "long":
+            sleeve = "full"
+        if category in self.outerwear and neck in {"", "unknown", "none", "round", "collar"}:
+            neck = "high"
+        attrs["category"] = category
+        attrs["sleeve"] = sleeve
+        attrs["neck"] = neck
+        return attrs
+
+    def _is_high_neck(self, attrs):
+        neck = attrs.get("neck", "unknown")
+        category = attrs.get("category", "unknown")
+        if neck in HIGH_NECK_TYPES:
+            return True
+        if category in self.outerwear:
+            return neck not in {"v_neck", "scoop", "boat"}
+        return False
+
+    def _arm_cutoff(self, attrs):
+        sleeve = attrs.get("sleeve", "unknown")
+        if sleeve in self.arm_cutoff_ratios:
+            return self.arm_cutoff_ratios[sleeve]
+        if attrs.get("category") in self.outerwear:
+            return 1.0
+        return self.arm_cutoff_ratios["unknown"]
+
+    def _category_forbidden_mask(self, parse_map, category, shape):
+        """Body zones this garment category must NEVER edit.
+
+        Upper garments cannot touch legs/pants/skirt/shoes; lower garments
+        cannot touch torso clothes/arms. Dresses and jumpsuits span both, so
+        nothing is forbidden for them.
+        """
+        h, w = shape
+        forbidden = np.zeros((h, w), dtype=np.uint8)
+        if category in {"dress", "jumpsuit"}:
+            return forbidden
+        if category in self.lower_categories:
+            zone_labels = [5, 7, 14, 15]      # upper_clothes, coat, arms
+        else:
+            zone_labels = [9, 12, 16, 17, 18, 19]  # pants, skirt, legs, shoes
+        for label in zone_labels:
+            forbidden = cv2.bitwise_or(
+                forbidden, ((parse_map == label).astype(np.uint8) * 255)
+            )
+        # Leave a 3px tolerance at the waist/hem boundary so the new garment
+        # edge can still blend over the seam.
+        if np.count_nonzero(forbidden) > 0:
+            forbidden = cv2.erode(
+                forbidden, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), 1
+            )
+        return forbidden
 
     def generate(self, person_results, garment_results):
         log("\n" + "="*60)
@@ -33,7 +101,13 @@ class SmartMaskGenerator:
         face_data = person_results["face"]
         hair_mask = person_results["hair_mask"]
         hands_data = person_results["hands"]
-        garment_attrs = garment_results["attributes"]
+        garment_attrs = self._normalize_attrs(garment_results.get("attributes"))
+        cutoff = self._arm_cutoff(garment_attrs)
+        high_neck = self._is_high_neck(garment_attrs)
+        log(
+            f"  Rules → category={garment_attrs['category']} sleeve={garment_attrs['sleeve']} "
+            f"neck={garment_attrs['neck']} arm_cutoff={cutoff:.2f} high_neck={high_neck}"
+        )
 
         # Person silhouette guardrail: keep masks strictly on the parsed person region
         body_mask = (parse_map != 0).astype(np.uint8) * 255
@@ -47,28 +121,117 @@ class SmartMaskGenerator:
         log(f"  Protected area: {np.sum(protected_mask > 0) / (h*w) * 100:.1f}%")
         log("\n[2/4] Building GARMENT REGION...")
         garment_region_mask = self._build_garment_region_mask(parse_map, garment_attrs, keypoints, (h, w))
+        # If the person currently wears longer sleeves than the target, those
+        # distal cloth pixels must also be inpainted so IDM can reveal skin or
+        # background. Bare distal arms remain protected.
+        old_sleeve_clear = self._old_distal_sleeve_clear_mask(
+            parse_map, keypoints, cutoff, (h, w)
+        )
+        garment_region_mask = cv2.bitwise_or(garment_region_mask, old_sleeve_clear)
+        if garment_attrs["category"] not in self.lower_categories:
+            # Always let the target garment redraw the collar/neckline;
+            # restrict below the parsed face so identity remains untouched.
+            neck_edit = self._neck_protection_mask(image, parse_map, face_data, keypoints, (h, w))
+            face_core = (parse_map == 13).astype(np.uint8) * 255
+            neck_edit = cv2.bitwise_and(neck_edit, cv2.bitwise_not(face_core))
+            garment_region_mask = cv2.bitwise_or(garment_region_mask, neck_edit)
+            protected_mask = cv2.bitwise_and(protected_mask, cv2.bitwise_not(neck_edit))
         garment_region_mask = cv2.bitwise_and(garment_region_mask, body_mask)
+        # Dilate garment ~4–5px so editable engulfs SCHP's missed fabric ring (ghost fix).
+        garment_region_mask = cv2.dilate(
+            garment_region_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), 1
+        )
+        garment_region_mask = cv2.morphologyEx(
+            garment_region_mask, cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), iterations=1,
+        )
+        # Collar transition only: do not use the complete garment edge here.
+        # The old implementation included arm/sleeve edges, which silently
+        # reopened distal arms after the sleeve cutoff had protected them.
+        edges = cv2.Canny(garment_region_mask, 50, 150)
+        transition = cv2.dilate(edges, np.ones((11, 11), np.uint8), iterations=1)
+        collar_roi = np.zeros((h, w), dtype=np.uint8)
+        if keypoints is not None and len(keypoints) >= 7:
+            ls, rs = keypoints[5], keypoints[6]
+            if ls[0] > 0 and rs[0] > 0 and ls[1] > 0 and rs[1] > 0:
+                shoulder_span = max(12, int(abs(float(rs[0]) - float(ls[0]))))
+                x1 = max(0, int(min(ls[0], rs[0]) - shoulder_span * 0.15))
+                x2 = min(w, int(max(ls[0], rs[0]) + shoulder_span * 0.15))
+                y1 = max(0, int(min(ls[1], rs[1]) - shoulder_span * 0.75))
+                y2 = min(h, int(max(ls[1], rs[1]) + shoulder_span * 0.12))
+                collar_roi[y1:y2, x1:x2] = 255
+        if not np.any(collar_roi):
+            # Conservative fallback: center upper torso, never lateral arms.
+            collar_roi[: max(1, h // 2), w // 4 : (3 * w) // 4] = 255
+        transition = cv2.bitwise_and(transition, collar_roi)
+        garment_region_mask = cv2.bitwise_or(garment_region_mask, transition)
+        garment_region_mask = cv2.bitwise_and(garment_region_mask, body_mask)
+
+        # HARD category restriction: an upper-body garment must never edit
+        # legs/pants/skirt pixels and a lower-body garment must never edit
+        # torso/arm pixels — regardless of dilation or transition bands.
+        forbidden_zone = self._category_forbidden_mask(
+            parse_map, garment_attrs["category"], (h, w)
+        )
+        if np.count_nonzero(forbidden_zone) > 0:
+            garment_region_mask = cv2.bitwise_and(
+                garment_region_mask, cv2.bitwise_not(forbidden_zone)
+            )
+            log(
+                f"  Category restriction ({garment_attrs['category']}): "
+                f"{np.sum(forbidden_zone > 0) / (h*w) * 100:.1f}% of frame locked"
+            )
         log(f"  Garment region: {np.sum(garment_region_mask > 0) / (h*w) * 100:.1f}%")
+
+        # Atomic tight hand hull from Stage-1 (MediaPipe) — one unit, no forearm pad.
+        # Do NOT subtract clothes: fingers over a shirt are labeled upper_clothes by
+        # parsers and carving them out shreds the atomic hull (finger artifacts).
+        tight_hand_mask = np.zeros((h, w), dtype=np.uint8)
+        for hand_mask in (hands_data or {}).get("masks", {}).values():
+            if hand_mask is not None and hand_mask.shape[:2] == (h, w):
+                tight_hand_mask = cv2.bitwise_or(
+                    tight_hand_mask, ((hand_mask > 0).astype(np.uint8) * 255)
+                )
+        if np.count_nonzero(tight_hand_mask) > 0:
+            tight_hand_mask = cv2.morphologyEx(
+                tight_hand_mask, cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), 1,
+            )
+            # Landmarks sit inside the silhouette — +1px covers fingertip flesh.
+            # Anything wider drags old-garment pixels back in around tight
+            # finger gaps (the "finger bleed" artifact).
+            tight_hand_mask = cv2.dilate(
+                tight_hand_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), 1
+            )
+        clothes = ((parse_map == 5) | (parse_map == 6) | (parse_map == 7)).astype(np.uint8) * 255
+        # Collar override: never let face/neck protect eat the garment transition band.
+        protected_mask = cv2.bitwise_and(protected_mask, cv2.bitwise_not(transition))
+        protected_mask = cv2.bitwise_or(protected_mask, tight_hand_mask)
+
         log("\n[3/4] Building EDITABLE mask...")
         editable_mask = cv2.bitwise_and(garment_region_mask, cv2.bitwise_not(protected_mask))
         log("\n[4/4] Refining mask edges...")
         if self.exact_edges:
-            # Keep hard boundaries from parser labels (no expansion)
             editable_mask = ((editable_mask > 0).astype(np.uint8) * 255)
             protected_mask = ((protected_mask > 0).astype(np.uint8) * 255)
         else:
             editable_mask = morphological_smooth(editable_mask, blur_radius=self.blur_radius)
             protected_mask = morphological_smooth(protected_mask, blur_radius=7)
+        # After smooth: re-assert atomic hands + no clothes-as-protect.
+        protected_mask = cv2.bitwise_and(protected_mask, cv2.bitwise_not(clothes))
+        protected_mask = cv2.bitwise_or(protected_mask, tight_hand_mask)
         editable_mask = cv2.bitwise_and(editable_mask, garment_region_mask)
         editable_mask = cv2.bitwise_and(editable_mask, cv2.bitwise_not(protected_mask))
-        # Safety fallback: if editable is still empty, use keypoint-based torso region
         if np.sum(editable_mask > 0) < 1000:
             log("WARNING: Editable mask too small, applying parse-label fallback")
-            # Fallback remains exact by using parser labels only
-            fallback_labels = [5, 6, 7, 9, 10, 12]  # upper, dress, coat, pants, jumpsuit, skirt
+            fallback_labels = [5, 6, 7, 9, 10, 12]
             fallback = np.zeros((h, w), dtype=np.uint8)
             for lbl in fallback_labels:
                 fallback = cv2.bitwise_or(fallback, ((parse_map == lbl).astype(np.uint8) * 255))
+            if cutoff >= 0.95:
+                fallback = cv2.bitwise_or(
+                    fallback, ((parse_map == 14) | (parse_map == 15)).astype(np.uint8) * 255
+                )
             editable_mask = cv2.bitwise_and(fallback, cv2.bitwise_not(protected_mask))
             editable_mask = cv2.bitwise_and(editable_mask, body_mask)
             log(f"Fallback editable pixels: {np.sum(editable_mask > 0)}")
@@ -83,24 +246,46 @@ class SmartMaskGenerator:
             editable_mask, cv2.bitwise_not(object_protection_mask)
         )
 
-        # The inpaint mask must contain editable pixels only. Including protected
-        # pixels here would explicitly ask the downstream model to redraw them.
         final_mask = self._refine_editable_mask(editable_mask)
         final_mask = cv2.bitwise_and(final_mask, garment_region_mask)
         final_mask = cv2.bitwise_and(final_mask, body_mask)
         final_mask = cv2.bitwise_and(final_mask, cv2.bitwise_not(protected_mask))
         final_mask = cv2.bitwise_and(final_mask, cv2.bitwise_not(object_protection_mask))
+        final_mask = cv2.bitwise_and(final_mask, cv2.bitwise_not(tight_hand_mask))
+        # Re-assert the category restriction after every refinement step.
+        if np.count_nonzero(forbidden_zone) > 0:
+            final_mask = cv2.bitwise_and(final_mask, cv2.bitwise_not(forbidden_zone))
+            editable_mask = cv2.bitwise_and(
+                editable_mask, cv2.bitwise_not(forbidden_zone)
+            )
+            protected_mask = cv2.bitwise_or(protected_mask, forbidden_zone)
+        protected_mask = cv2.bitwise_or(protected_mask, tight_hand_mask)
         editable_mask = final_mask.copy()
+
+        # Export the sleeve-specific distal arm protection so the bridge can
+        # re-assert it after resize/dilation. Otherwise Stage 3b can turn a
+        # correct short/half-sleeve mask back into a full-arm IDM mask.
+        distal_arm_protect = np.zeros((h, w), dtype=np.uint8)
+        for side, label in (("left", 14), ("right", 15)):
+            arm = (parse_map == label).astype(np.uint8) * 255
+            distal_arm_protect = cv2.bitwise_or(
+                distal_arm_protect,
+                self._protected_arm_segment(arm, keypoints, side, cutoff, (h, w)),
+            )
+        distal_arm_protect = cv2.bitwise_or(distal_arm_protect, tight_hand_mask)
 
         composite_mask = np.zeros((h, w, 3), dtype=np.uint8)
         composite_mask[protected_mask > 0] = [0, 255, 0]
         composite_mask[editable_mask > 0] = [255, 0, 0]
         composite_mask[object_protection_mask > 0] = [0, 255, 255]
+        composite_mask[tight_hand_mask > 0] = [0, 255, 255]
 
         results = {
             "protected_mask": protected_mask, "editable_mask": editable_mask,
             "garment_region_mask": garment_region_mask, "composite_mask": composite_mask,
             "object_protection_mask": object_protection_mask,
+            "tight_hand_mask": tight_hand_mask,
+            "distal_arm_protect": distal_arm_protect,
             "final_mask": final_mask, "image_shape": (h, w), "garment_attrs": garment_attrs,
             "protected_labels": PROTECTED_LABELS,
             "stats": {
@@ -108,6 +293,7 @@ class SmartMaskGenerator:
                 "editable_pct": round(np.sum(editable_mask > 0) / (h*w) * 100, 2),
                 "garment_region_pct": round(np.sum(garment_region_mask > 0) / (h*w) * 100, 2),
                 "object_protection_pct": round(np.sum(object_protection_mask > 0) / (h*w) * 100, 2),
+                "tight_hand_pct": round(np.sum(tight_hand_mask > 0) / (h*w) * 100, 2),
                 "final_mask_pct": round(np.sum(final_mask > 0) / (h*w) * 100, 2),
             }
         }
@@ -124,16 +310,27 @@ class SmartMaskGenerator:
     def _build_protected_mask(self, image, parse_map, face_data, hair_mask, hands_data, keypoints, garment_attrs, shape):
         h, w = shape
         protected = np.zeros((h, w), dtype=np.uint8)
-        face_mask = face_data.get("face_mask")
+        category = (garment_attrs or {}).get("category", "unknown")
+        cutoff_ratio = self._arm_cutoff(garment_attrs)
+        face_mask = face_data.get("face_mask") if face_data else None
         if face_mask is not None:
-            protected = cv2.bitwise_or(protected, face_mask)
+            # Clip below chin so collar fabric isn't locked as protected.
+            eroded = face_mask.copy()
+            bbox = face_data.get("bbox", [0, 0, 0, 0])
+            chin_y = int(bbox[3]) if bbox and len(bbox) >= 4 else 0
+            if chin_y > 0:
+                eroded[chin_y + max(2, h // 100):, :] = 0
+            protected = cv2.bitwise_or(protected, eroded)
         if hair_mask is not None:
             protected = cv2.bitwise_or(protected, hair_mask)
-        for hand_label, hand_mask in hands_data.get("masks", {}).items():
-            if hand_mask is not None:
-                protected = cv2.bitwise_or(protected, hand_mask)
-        sleeve = garment_attrs.get("sleeve", "unknown") if garment_attrs else "unknown"
-        cutoff_ratio = self.arm_cutoff_ratios.get(sleeve, self.arm_cutoff_ratios['unknown'])
+        # Atomic hands only (tight hull from Stage-1). No SCHP forearm / wrist disks.
+        # Keep full MediaPipe hull even where it overlaps upper_clothes (phone selfie).
+        hand_keep = np.zeros((h, w), dtype=np.uint8)
+        for hand_mask in (hands_data or {}).get("masks", {}).values():
+            if hand_mask is None or hand_mask.shape[:2] != (h, w):
+                continue
+            hand_keep = cv2.bitwise_or(hand_keep, ((hand_mask > 0).astype(np.uint8) * 255))
+        protected = cv2.bitwise_or(protected, hand_keep)
         left_arm = (parse_map == 14).astype(np.uint8) * 255
         right_arm = (parse_map == 15).astype(np.uint8) * 255
         left_arm = self._protected_arm_segment(left_arm, keypoints, "left", cutoff_ratio, shape)
@@ -144,15 +341,19 @@ class SmartMaskGenerator:
         protected = cv2.bitwise_or(protected, schp_face)
         schp_hair = (parse_map == 2).astype(np.uint8) * 255
         protected = cv2.bitwise_or(protected, schp_hair)
-        neck_mask = self._neck_protection_mask(image, parse_map, face_data, keypoints, shape)
-        protected = cv2.bitwise_or(protected, neck_mask)
+        # The TARGET garment, not the old garment/skin parse, defines the
+        # neckline. Protecting the old neck contour leaves ghost collars and
+        # prevents V-necks, polos and high-neck garments from changing shape.
+        # (Lower-body garments never touch the neck via category restriction.)
+        log("  Neck: EDITABLE (target garment defines neckline)")
         for label_idx in [1, 4]:
             region = (parse_map == label_idx).astype(np.uint8) * 255
             protected = cv2.bitwise_or(protected, region)
-        for label_idx in [16, 17, 18, 19]:
-            region = (parse_map == label_idx).astype(np.uint8) * 255
-            protected = cv2.bitwise_or(protected, region)
-        # Exact mode: no broad dilation here (avoids circular over-protection)
+        # Legs/shoes only for lower/full-body garments (avoid stray green on jeans).
+        if category in self.lower_categories or category in {"dress", "jumpsuit"}:
+            for label_idx in [16, 17, 18, 19]:
+                region = (parse_map == label_idx).astype(np.uint8) * 255
+                protected = cv2.bitwise_or(protected, region)
         return ((protected > 0).astype(np.uint8) * 255)
 
     def _build_garment_region_mask(self, parse_map, garment_attrs, keypoints, shape):
@@ -181,42 +382,99 @@ class SmartMaskGenerator:
                 garment_region = self._upper_body_mask(parse_map, sleeve, keypoints, shape)
         return garment_region
 
+    def _sleeve_arm_editable(self, parse_map, sleeve, keypoints, shape):
+        """Arm pixels for garment sleeve length (pose corridor fills short-sleeve gaps)."""
+        h, w = shape
+        cutoff = self.arm_cutoff_ratios.get(sleeve, 0.22)
+        if cutoff <= 0:
+            return np.zeros((h, w), dtype=np.uint8)
+        # Start empty. Seeding this with both complete parse arms made every
+        # sleeve type effectively full sleeve before protection was applied.
+        out = np.zeros((h, w), dtype=np.uint8)
+        for side in ("left", "right"):
+            shoulder, wrist = self._arm_keypoints(keypoints, side)
+            if shoulder is None or wrist is None:
+                continue
+            elbow = None
+            if keypoints is not None and len(keypoints) >= 9:
+                e = keypoints[7] if side == "left" else keypoints[8]
+                if e[0] > 0 and e[1] > 0:
+                    elbow = e.astype(np.float32)
+            corridor = np.zeros((h, w), dtype=np.uint8)
+            thick = max(16, int(np.linalg.norm(wrist - shoulder) * 0.26))
+            if elbow is not None:
+                cv2.line(corridor, (int(shoulder[0]), int(shoulder[1])), (int(elbow[0]), int(elbow[1])), 255, thick)
+                cv2.line(corridor, (int(elbow[0]), int(elbow[1])), (int(wrist[0]), int(wrist[1])), 255, thick)
+            else:
+                cv2.line(corridor, (int(shoulder[0]), int(shoulder[1])), (int(wrist[0]), int(wrist[1])), 255, thick)
+            corridor = self._segment_arm_by_ratio(
+                corridor, shoulder, wrist, cutoff, keep_distal=False
+            )
+            support = ((parse_map != 0) | (parse_map == 5) | (parse_map == 7) | (parse_map == 14) | (parse_map == 15)).astype(np.uint8) * 255
+            support = cv2.dilate(support, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)))
+            corridor = cv2.bitwise_and(corridor, support)
+            if cutoff < 1.0:
+                arm = (parse_map == (14 if side == "left" else 15)).astype(np.uint8) * 255
+                out = cv2.bitwise_or(out, self._cutoff_arm(arm, keypoints, side, cutoff, shape))
+            out = cv2.bitwise_or(out, corridor)
+        return ((out > 0).astype(np.uint8) * 255)
+
     def _upper_body_mask(self, parse_map, sleeve, keypoints, shape):
         h, w = shape
-        mask = np.zeros((h, w), dtype=np.uint8)
         upper_clothes = (parse_map == 5).astype(np.uint8) * 255
         dress_region = (parse_map == 6).astype(np.uint8) * 255
         coat_region = (parse_map == 7).astype(np.uint8) * 255
         torso_seed = cv2.bitwise_or(upper_clothes, cv2.bitwise_or(dress_region, coat_region))
-        mask = cv2.bitwise_or(mask, torso_seed)
-        cutoff_ratio = self.arm_cutoff_ratios.get(sleeve, 0.5)
-        if cutoff_ratio > 0:
-            left_arm = (parse_map == 14).astype(np.uint8) * 255
-            right_arm = (parse_map == 15).astype(np.uint8) * 255
-            if cutoff_ratio < 1.0:
-                left_arm = self._cutoff_arm(left_arm, keypoints, "left", cutoff_ratio, shape)
-                right_arm = self._cutoff_arm(right_arm, keypoints, "right", cutoff_ratio, shape)
-            mask = cv2.bitwise_or(mask, left_arm)
-            mask = cv2.bitwise_or(mask, right_arm)
+        # Slight expand so shoulder/collar pixels aren't left unmapped.
+        torso_seed = cv2.dilate(torso_seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), 1)
+        mask = cv2.bitwise_or(torso_seed, self._sleeve_arm_editable(parse_map, sleeve, keypoints, shape))
         mask = self._retain_connected_garment_components(mask, torso_seed, keypoints, shape)
         return ((mask > 0).astype(np.uint8) * 255)
 
-    def _outerwear_mask(self, parse_map, sleeve, keypoints, shape):
+    def _old_distal_sleeve_clear_mask(self, parse_map, keypoints, cutoff, shape):
+        """Old cloth beyond the target sleeve end that IDM must erase."""
         h, w = shape
-        mask = np.zeros((h, w), dtype=np.uint8)
+        if cutoff >= 1.0:
+            return np.zeros((h, w), dtype=np.uint8)
+        old_cloth = (
+            (parse_map == 5) | (parse_map == 6) | (parse_map == 7)
+        ).astype(np.uint8) * 255
+        clear = np.zeros((h, w), dtype=np.uint8)
+        for side in ("left", "right"):
+            shoulder, wrist = self._arm_keypoints(keypoints, side)
+            if shoulder is None or wrist is None:
+                continue
+            corridor = np.zeros((h, w), dtype=np.uint8)
+            elbow = None
+            if keypoints is not None and len(keypoints) >= 9:
+                candidate = keypoints[7] if side == "left" else keypoints[8]
+                if candidate[0] > 0 and candidate[1] > 0:
+                    elbow = candidate.astype(np.float32)
+            thickness = max(18, int(np.linalg.norm(wrist - shoulder) * 0.34))
+            points = [shoulder, wrist] if elbow is None else [shoulder, elbow, wrist]
+            for start, end in zip(points[:-1], points[1:]):
+                cv2.line(
+                    corridor,
+                    (int(start[0]), int(start[1])),
+                    (int(end[0]), int(end[1])),
+                    255,
+                    thickness,
+                )
+            distal = self._segment_arm_by_ratio(
+                corridor, shoulder, wrist, cutoff, keep_distal=True
+            )
+            clear = cv2.bitwise_or(clear, cv2.bitwise_and(distal, old_cloth))
+        return clear
+
+    def _outerwear_mask(self, parse_map, sleeve, keypoints, shape):
         coat = (parse_map == 7).astype(np.uint8) * 255
         upper = (parse_map == 5).astype(np.uint8) * 255
         torso_seed = cv2.bitwise_or(coat, upper)
-        mask = cv2.bitwise_or(mask, torso_seed)
-        cutoff_ratio = self.arm_cutoff_ratios.get(sleeve, 1.0)
-        if cutoff_ratio > 0:
-            left_arm = (parse_map == 14).astype(np.uint8) * 255
-            right_arm = (parse_map == 15).astype(np.uint8) * 255
-            if cutoff_ratio < 1.0:
-                left_arm = self._cutoff_arm(left_arm, keypoints, "left", cutoff_ratio, shape)
-                right_arm = self._cutoff_arm(right_arm, keypoints, "right", cutoff_ratio, shape)
-            mask = cv2.bitwise_or(mask, left_arm)
-            mask = cv2.bitwise_or(mask, right_arm)
+        torso_seed = cv2.dilate(torso_seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), 1)
+        # Outerwear defaults to full sleeve when unknown.
+        if sleeve in {"", "unknown", "none"}:
+            sleeve = "full"
+        mask = cv2.bitwise_or(torso_seed, self._sleeve_arm_editable(parse_map, sleeve, keypoints, shape))
         mask = self._retain_connected_garment_components(mask, torso_seed, keypoints, shape)
         return ((mask > 0).astype(np.uint8) * 255)
 
@@ -505,7 +763,22 @@ class SmartMaskGenerator:
         if np.sum(seed > 0) == 0:
             return mask
 
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+        # Expand seed down the arms so full-sleeve pose corridors stay attached
+        # (otherwise short-sleeve gaps disconnect arm tubes from the torso).
+        for side in ("left", "right"):
+            shoulder, wrist = self._arm_keypoints(keypoints, side)
+            if shoulder is None or wrist is None:
+                continue
+            thick = max(18, int(np.linalg.norm(wrist - shoulder) * 0.28))
+            cv2.line(
+                seed,
+                (int(shoulder[0]), int(shoulder[1])),
+                (int(wrist[0]), int(wrist[1])),
+                255,
+                thick,
+            )
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
         expanded_seed = cv2.dilate(seed, kernel)
         num_labels, labels = cv2.connectedComponents((mask > 0).astype(np.uint8))
         if num_labels <= 1:
@@ -569,6 +842,24 @@ class SmartMaskGenerator:
         if "final_mask" in mask_results:
             save_image(mask_results["final_mask"], os.path.join(output_dir, "04_final_mask.png"))
             np.save(os.path.join(output_dir, "final_mask.npy"), mask_results["final_mask"])
+        if "tight_hand_mask" in mask_results:
+            save_image(
+                mask_results["tight_hand_mask"],
+                os.path.join(output_dir, "06_tight_hand_mask.png"),
+            )
+            np.save(
+                os.path.join(output_dir, "tight_hand_mask.npy"),
+                mask_results["tight_hand_mask"],
+            )
+        if "distal_arm_protect" in mask_results:
+            save_image(
+                mask_results["distal_arm_protect"],
+                os.path.join(output_dir, "07_distal_arm_protect.png"),
+            )
+            np.save(
+                os.path.join(output_dir, "distal_arm_protect.npy"),
+                mask_results["distal_arm_protect"],
+            )
         if np.any(mask_results.get("object_protection_mask", 0)):
             save_image(
                 mask_results["object_protection_mask"],

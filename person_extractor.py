@@ -15,317 +15,235 @@ from utils import (log, load_image, save_image, resize_image, normalize_image, f
 
 
 class SCHPPersonParser:
-    """Self-Correction Human Parsing (SCHP) for person segmentation."""
+    """Person parsing via IDM-VTON ONNX ATR + LIP fusion.
+
+    Drop-in replacement for the old single SCHP LIP model. Outputs are remapped
+    to the existing LIP-20 label IDs so mask_generator / Stage 1 stay unchanged.
+    """
+
+    # ATR label → LIP-20 label (SCHP_LABELS). ATR neck(18) → face(13).
+    ATR_TO_LIP = np.array(
+        [
+            0,   # 0 bg
+            1,   # 1 hat
+            2,   # 2 hair
+            4,   # 3 sunglasses
+            5,   # 4 upper-clothes
+            12,  # 5 skirt
+            9,   # 6 pants
+            6,   # 7 dress
+            0,   # 8 belt → bg
+            18,  # 9 left-shoe
+            19,  # 10 right-shoe
+            13,  # 11 face
+            16,  # 12 left-leg
+            17,  # 13 right-leg
+            14,  # 14 left-arm
+            15,  # 15 right-arm
+            0,   # 16 bag → bg
+            11,  # 17 scarf
+            13,  # 18 neck → face (no LIP neck id; shoes own 18/19)
+        ],
+        dtype=np.uint8,
+    )
+
     def __init__(self, device=DEVICE):
         self.device = device
-        self.model = None
-        self.processor = None
-        self.backend = "custom"
-        self.model_path = PERSON_MODELS["schp"]["path"]
-        self.hf_model_name = PERSON_MODELS["schp"].get("hf_model_name")
+        self.atr_session = None
+        self.lip_session = None
+        self.backend = "onnx_atr_lip"
         self.num_classes = 20
-        self.input_size = (473, 473)
-
-    def _download_model(self):
-        if os.path.exists(self.model_path):
-            log("SCHP model already exists")
-            return
-        log("Downloading SCHP model...")
-        ensure_dir(os.path.dirname(self.model_path))
-        url = PERSON_MODELS["schp"]["url"]
-        try:
-            urllib.request.urlretrieve(url, self.model_path)
-            log(f"SCHP model downloaded to {self.model_path}")
-        except Exception as e:
-            log(f"Error downloading SCHP: {e}")
-            log("Please download manually from: https://github.com/GoGoDuck912/Self-Correction-Human-Parsing")
-
-    def _build_model(self):
-        log("Building SCHP ResNet-101 model...")
-
-        class Bottleneck(nn.Module):
-            expansion = 4
-            def __init__(self, inplanes, planes, stride=1, dilation=1, downsample=None):
-                super().__init__()
-                self.conv1 = nn.Conv2d(inplanes, planes, 1, bias=False)
-                self.bn1 = nn.BatchNorm2d(planes)
-                self.conv2 = nn.Conv2d(planes, planes, 3, stride=stride, padding=dilation, dilation=dilation, bias=False)
-                self.bn2 = nn.BatchNorm2d(planes)
-                self.conv3 = nn.Conv2d(planes, planes * 4, 1, bias=False)
-                self.bn3 = nn.BatchNorm2d(planes * 4)
-                self.relu = nn.ReLU(inplace=True)
-                self.downsample = downsample
-            def forward(self, x):
-                residual = self.downsample(x) if self.downsample else x
-                out = self.relu(self.bn1(self.conv1(x)))
-                out = self.relu(self.bn2(self.conv2(out)))
-                out = self.bn3(self.conv3(out))
-                return self.relu(out + residual)
-
-        class SCHPNet(nn.Module):
-            def __init__(self, num_classes=20):
-                super().__init__()
-                self.conv1 = nn.Conv2d(3, 64, 3, stride=2, padding=1, bias=False)
-                self.bn1 = nn.BatchNorm2d(64)
-                self.relu1 = nn.ReLU(inplace=False)
-                self.conv2 = nn.Conv2d(64, 64, 3, stride=1, padding=1, bias=False)
-                self.bn2 = nn.BatchNorm2d(64)
-                self.relu2 = nn.ReLU(inplace=False)
-                self.conv3 = nn.Conv2d(64, 128, 3, stride=1, padding=1, bias=False)
-                self.bn3 = nn.BatchNorm2d(128)
-                self.relu3 = nn.ReLU(inplace=False)
-                self.relu = nn.ReLU(inplace=True)
-                self.maxpool = nn.MaxPool2d(3, stride=2, padding=1)
-                self.inplanes = 128
-                self.layer1 = self._make_layer(Bottleneck, 64, 3)
-                self.layer2 = self._make_layer(Bottleneck, 128, 4, stride=2)
-                self.layer3 = self._make_layer(Bottleneck, 256, 23, stride=2)
-                self.layer4 = self._make_layer(Bottleneck, 512, 3, stride=1, dilation=2)
-                self.context_encoding = nn.ModuleDict({
-                    'stages': nn.ModuleList([
-                        nn.Sequential(nn.AdaptiveAvgPool2d(s), nn.Conv2d(2048, 512, 1, bias=False), nn.BatchNorm2d(512), nn.ReLU(inplace=True))
-                        for s in [1, 2, 3, 6]
-                    ]),
-                    'bottleneck': nn.Sequential(
-                        nn.Conv2d(4096, 512, 3, padding=1, bias=False),
-                        nn.BatchNorm2d(512),
-                        nn.ReLU(inplace=True)
-                    )
-                })
-                self.decoder = nn.ModuleDict({
-                    'conv1': nn.Sequential(nn.Conv2d(512, 256, 1, bias=False), nn.BatchNorm2d(256), nn.ReLU(inplace=True)),
-                    'conv2': nn.Sequential(nn.Conv2d(256, 48, 1, bias=False), nn.BatchNorm2d(48), nn.ReLU(inplace=True)),
-                    'conv3': nn.Sequential(
-                        nn.Conv2d(304, 256, 1, bias=False),
-                        nn.BatchNorm2d(256),
-                        nn.Conv2d(256, 256, 1, bias=False),
-                        nn.BatchNorm2d(256)
-                    ),
-                    'conv4': nn.Conv2d(256, num_classes, 1)
-                })
-                self.edge = nn.ModuleDict({
-                    'conv1': nn.Sequential(nn.Conv2d(256, 256, 1, bias=False), nn.BatchNorm2d(256), nn.ReLU(inplace=True)),
-                    'conv2': nn.Sequential(nn.Conv2d(512, 256, 1, bias=False), nn.BatchNorm2d(256), nn.ReLU(inplace=True)),
-                    'conv3': nn.Sequential(nn.Conv2d(1024, 256, 1, bias=False), nn.BatchNorm2d(256), nn.ReLU(inplace=True)),
-                    'conv4': nn.Conv2d(256, 2, 3, padding=1),
-                    'conv5': nn.Conv2d(6, 2, 1)
-                })
-                self.fushion = nn.Sequential(
-                    nn.Conv2d(1024, 256, 1, bias=False),
-                    nn.BatchNorm2d(256),
-                    nn.Dropout2d(0.1),
-                    nn.Conv2d(256, num_classes, 1)
-                )
-
-            def _make_layer(self, block, planes, blocks, stride=1, dilation=1):
-                downsample = None
-                if stride != 1 or self.inplanes != planes * block.expansion:
-                    downsample = nn.Sequential(
-                        nn.Conv2d(self.inplanes, planes * block.expansion, 1, stride=stride, bias=False),
-                        nn.BatchNorm2d(planes * block.expansion)
-                    )
-                layers = [block(self.inplanes, planes, stride, dilation, downsample)]
-                self.inplanes = planes * block.expansion
-                for _ in range(1, blocks):
-                    layers.append(block(self.inplanes, planes, dilation=dilation))
-                return nn.Sequential(*layers)
-
-            def forward(self, x):
-                x = self.relu1(self.bn1(self.conv1(x)))
-                x = self.relu2(self.bn2(self.conv2(x)))
-                x = self.relu3(self.bn3(self.conv3(x)))
-                x = self.maxpool(x)
-                x2 = self.layer1(x)
-                x3 = self.layer2(x2)
-                x4 = self.layer3(x3)
-                x5 = self.layer4(x4)
-
-                stages = self.context_encoding['stages']
-                stage_outs = []
-                for stage_idx in range(len(stages)):
-                    stage_outs.append(
-                        F.interpolate(stages[stage_idx](x5), size=x5.shape[2:], mode='bilinear', align_corners=True)
-                    )
-                context = self.context_encoding['bottleneck'](torch.cat(stage_outs + [x5], dim=1))
-
-                parsing_top = F.interpolate(
-                    self.decoder['conv1'](context),
-                    size=x2.shape[2:],
-                    mode='bilinear',
-                    align_corners=True,
-                )
-                parsing_low = self.decoder['conv2'](x2)
-                parsing_features = self.decoder['conv3'](torch.cat([parsing_top, parsing_low], dim=1))
-                parsing_features = self.relu(parsing_features)
-                parsing_result = self.decoder['conv4'](parsing_features)
-
-                edge1_fea = self.edge['conv1'](x2)
-                edge2_fea = self.edge['conv2'](x3)
-                edge3_fea = self.edge['conv3'](x4)
-                edge1 = self.edge['conv4'](edge1_fea)
-                edge2 = self.edge['conv4'](edge2_fea)
-                edge3 = self.edge['conv4'](edge3_fea)
-
-                edge2_fea = F.interpolate(edge2_fea, size=x2.shape[2:], mode='bilinear', align_corners=True)
-                edge3_fea = F.interpolate(edge3_fea, size=x2.shape[2:], mode='bilinear', align_corners=True)
-                edge2 = F.interpolate(edge2, size=x2.shape[2:], mode='bilinear', align_corners=True)
-                edge3 = F.interpolate(edge3, size=x2.shape[2:], mode='bilinear', align_corners=True)
-                edge_result = self.edge['conv5'](torch.cat([edge1, edge2, edge3], dim=1))
-                edge_features = torch.cat([edge1_fea, edge2_fea, edge3_fea], dim=1)
-
-                fusion_input = torch.cat([parsing_features, edge_features], dim=1)
-                fusion_hidden = self.fushion[0](fusion_input)
-                fusion_hidden = self.relu(self.fushion[1](fusion_hidden))
-                fusion_hidden = self.fushion[2](fusion_hidden)
-                fusion_result = self.fushion[3](fusion_hidden)
-                return [[parsing_result, fusion_result], [edge_result]]
-
-        self.model = SCHPNet(self.num_classes).to(self.device)
-        if os.path.exists(self.model_path):
-            try:
-                ckpt = torch.load(self.model_path, map_location=self.device, weights_only=False)
-                state = ckpt.get('state_dict', ckpt)
-                state = {k.replace('module.', '', 1): v for k, v in state.items()}
-                missing, unexpected = self.model.load_state_dict(state, strict=False)
-                loaded = len(state) - len(missing)
-                log(f"SCHP loaded: {loaded}/{len(state)} keys ({len(missing)} missing)")
-            except Exception as e:
-                log(f"Could not load pretrained weights: {e}")
-        self.model.eval()
-        log("SCHP model ready")
-
-    def _load_transformers_backend(self):
-        if not self.hf_model_name:
-            return False
-        try:
-            from transformers import AutoImageProcessor, AutoModelForSemanticSegmentation
-            log(f"Loading SCHP HuggingFace model: {self.hf_model_name}")
-            self.processor = AutoImageProcessor.from_pretrained(self.hf_model_name, trust_remote_code=True)
-            self.model = AutoModelForSemanticSegmentation.from_pretrained(self.hf_model_name, trust_remote_code=True)
-            self.model = self.model.to(self.device)
-            self.model.eval()
-            self.backend = "transformers"
-            log("SCHP transformers backend ready")
-            return True
-        except Exception as e:
-            log(f"Could not load transformers SCHP backend: {e}")
-            self.processor = None
-            self.model = None
-            self.backend = "custom"
-            return False
+        root = os.path.dirname(os.path.abspath(__file__))
+        hp = PERSON_MODELS["schp"]
+        self.atr_path = hp.get("atr_onnx") or os.path.join(root, "humanparsing", "parsing_atr.onnx")
+        self.lip_path = hp.get("lip_onnx") or os.path.join(root, "humanparsing", "parsing_lip.onnx")
 
     def load(self):
-        if self._load_transformers_backend():
-            return self
-        self._download_model()
-        self._build_model()
-        self.backend = "custom"
+        import onnxruntime as ort
+
+        if not os.path.exists(self.atr_path) or not os.path.exists(self.lip_path):
+            raise FileNotFoundError(
+                f"ONNX humanparsing weights missing:\n  {self.atr_path}\n  {self.lip_path}"
+            )
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        available = ort.get_available_providers()
+        providers = (
+            ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            if "CUDAExecutionProvider" in available and str(self.device).startswith("cuda")
+            else ["CPUExecutionProvider"]
+        )
+        log(f"Loading ONNX ATR+LIP humanparsing ({providers[0]})...")
+        self.atr_session = ort.InferenceSession(
+            self.atr_path, sess_options=opts, providers=providers
+        )
+        self.lip_session = ort.InferenceSession(
+            self.lip_path, sess_options=opts, providers=providers
+        )
+        self.backend = "onnx_atr_lip"
+        log("ONNX ATR+LIP humanparsing ready")
         return self
 
     def unload(self):
-        self.model = None
-        self.processor = None
-        self.backend = "custom"
+        self.atr_session = None
+        self.lip_session = None
         free_gpu_memory()
 
-    def _get_affine_transform(self, center, scale, output_size, inv=False):
-        scale = np.asarray(scale, dtype=np.float32)
+    @staticmethod
+    def _get_dir(src_point, rot_rad):
+        sn, cs = np.sin(rot_rad), np.cos(rot_rad)
+        return [
+            src_point[0] * cs - src_point[1] * sn,
+            src_point[0] * sn + src_point[1] * cs,
+        ]
+
+    @staticmethod
+    def _get_3rd_point(a, b):
+        direct = a - b
+        return b + np.array([-direct[1], direct[0]], dtype=np.float32)
+
+    def _get_affine_transform(self, center, scale, rot, output_size, inv=0):
+        if not isinstance(scale, np.ndarray):
+            scale = np.array([scale, scale], dtype=np.float32)
         src_w = scale[0]
         dst_w = output_size[1]
         dst_h = output_size[0]
-
-        src_dir = np.array([0, src_w * -0.5], dtype=np.float32)
-        dst_dir = np.array([0, (dst_w - 1) * -0.5], dtype=np.float32)
-
+        rot_rad = np.pi * rot / 180.0
+        src_dir = self._get_dir([0, src_w * -0.5], rot_rad)
+        dst_dir = np.array([0, (dst_w - 1) * -0.5], np.float32)
         src = np.zeros((3, 2), dtype=np.float32)
         dst = np.zeros((3, 2), dtype=np.float32)
         src[0, :] = center
         src[1, :] = center + src_dir
         dst[0, :] = [(dst_w - 1) * 0.5, (dst_h - 1) * 0.5]
-        dst[1, :] = np.array([(dst_w - 1) * 0.5, (dst_h - 1) * 0.5], dtype=np.float32) + dst_dir
-        src[2, :] = src[1, :] + np.array([-(src[0, 1] - src[1, 1]), src[0, 0] - src[1, 0]], dtype=np.float32)
-        dst[2, :] = dst[1, :] + np.array([-(dst[0, 1] - dst[1, 1]), dst[0, 0] - dst[1, 0]], dtype=np.float32)
-
+        dst[1, :] = np.array([(dst_w - 1) * 0.5, (dst_h - 1) * 0.5]) + dst_dir
+        src[2:, :] = self._get_3rd_point(src[0, :], src[1, :])
+        dst[2:, :] = self._get_3rd_point(dst[0, :], dst[1, :])
         if inv:
             return cv2.getAffineTransform(np.float32(dst), np.float32(src))
         return cv2.getAffineTransform(np.float32(src), np.float32(dst))
 
-    def _warp_to_schp_input(self, image_bgr):
-        h, w = image_bgr.shape[:2]
-        aspect_ratio = self.input_size[1] / self.input_size[0]
+    def _transform_logits(self, logits, center, scale, width, height, input_size):
+        trans = self._get_affine_transform(center, scale, 0, input_size, inv=1)
+        channels = [
+            cv2.warpAffine(
+                logits[:, :, i],
+                trans,
+                (int(width), int(height)),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            for i in range(logits.shape[2])
+        ]
+        return np.stack(channels, axis=2)
+
+    def _prep_input(self, image_rgb, input_size):
+        img = image_rgb[:, :, ::-1].copy()  # RGB → BGR
+        h, w, _ = img.shape
+        aspect = input_size[1] * 1.0 / input_size[0]
         center = np.array([w * 0.5, h * 0.5], dtype=np.float32)
-        box_w = w - 1
-        box_h = h - 1
-        if box_w > aspect_ratio * box_h:
-            box_h = box_w / aspect_ratio
-        elif box_w < aspect_ratio * box_h:
-            box_w = box_h * aspect_ratio
+        box_w, box_h = float(w - 1), float(h - 1)
+        if box_w > aspect * box_h:
+            box_h = box_w / aspect
+        elif box_w < aspect * box_h:
+            box_w = box_h * aspect
         scale = np.array([box_w, box_h], dtype=np.float32)
-        trans = self._get_affine_transform(center, scale, self.input_size)
+        trans = self._get_affine_transform(center, scale, 0, np.asarray(input_size))
         warped = cv2.warpAffine(
-            image_bgr,
+            img,
             trans,
-            (int(self.input_size[1]), int(self.input_size[0])),
+            (int(input_size[1]), int(input_size[0])),
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=(0, 0, 0),
         )
-        return warped, center, scale
+        tensor = warped.astype(np.float32) / 255.0
+        mean = np.array([0.406, 0.456, 0.485], dtype=np.float32)
+        std = np.array([0.225, 0.224, 0.229], dtype=np.float32)
+        tensor = ((tensor - mean) / std).transpose(2, 0, 1)[None].astype(np.float32)
+        return tensor, center, scale, w, h
 
-    def _transform_logits_back(self, logits, center, scale, width, height):
-        trans = self._get_affine_transform(center, scale, self.input_size, inv=True)
-        channels = logits.shape[2]
-        restored = []
-        for channel_idx in range(channels):
-            restored.append(
-                cv2.warpAffine(
-                    logits[:, :, channel_idx],
-                    trans,
-                    (int(width), int(height)),
-                    flags=cv2.INTER_LINEAR,
-                    borderMode=cv2.BORDER_CONSTANT,
-                    borderValue=0,
-                )
-            )
-        return np.stack(restored, axis=2)
+    def _atr_to_lip(self, atr_map):
+        atr_map = atr_map.astype(np.int32)
+        out = np.zeros_like(atr_map, dtype=np.uint8)
+        lut = self.ATR_TO_LIP
+        valid = (atr_map >= 0) & (atr_map < len(lut))
+        out[valid] = lut[atr_map[valid]]
+        return out
 
     def parse(self, image):
-        if self.model is None:
+        if self.atr_session is None or self.lip_session is None:
             self.load()
-        if self.model is None:
-            raise RuntimeError("SCHP model could not be loaded")
 
-        h, w = image.shape[:2]
+        # ATR @ 512 + hole-fill (IDM-VTON parsing_api)
+        image_atr, c, s, w, h = self._prep_input(image, [512, 512])
+        atr_out = self.atr_session.run(None, {"input.1": image_atr})
+        upsample = torch.nn.Upsample(size=[512, 512], mode="bilinear", align_corners=True)
+        atr_logits = (
+            upsample(torch.from_numpy(atr_out[1][0]).unsqueeze(0))
+            .squeeze()
+            .permute(1, 2, 0)
+            .cpu()
+            .numpy()
+        )
+        atr_logits = self._transform_logits(atr_logits, c, s, w, h, input_size=[512, 512])
+        parsing_result = np.argmax(atr_logits, axis=2)
+        parsing_result = np.pad(parsing_result, pad_width=1, mode="constant", constant_values=0)
 
-        if self.backend == "transformers":
-            if self.processor is None or self.model is None:
-                raise RuntimeError("SCHP transformers backend selected but not initialized")
-            inputs = self.processor(images=image, return_tensors="pt")
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
-            with torch.no_grad():
-                output = self.model(**inputs)
-                logits = getattr(output, "parsing_logits", None)
-                if logits is None:
-                    logits = output.logits
-                logits = F.interpolate(logits, size=(h, w), mode='bilinear', align_corners=False)
-                parse_map = logits.argmax(dim=1).squeeze(0).cpu().numpy()
-            return parse_map.astype(np.uint8)
+        arm_mask = (parsing_result == 14).astype(np.float32) + (parsing_result == 15).astype(
+            np.float32
+        )
+        upper_cloth_mask = (parsing_result == 4).astype(np.float32) + arm_mask
+        img = np.where(upper_cloth_mask, 255, 0).astype(np.uint8)
+        img_copy = img.copy()
+        flood_mask = np.zeros((img.shape[0] + 2, img.shape[1] + 2), dtype=np.uint8)
+        cv2.floodFill(img, flood_mask, (0, 0), 255)
+        dst = cv2.bitwise_or(img_copy, cv2.bitwise_not(img))
+        parsing_result_filled = dst / 255.0 * 4
+        parsing_result_woarm = np.where(
+            parsing_result_filled == 4, parsing_result_filled, parsing_result
+        )
+        filled_hole = (
+            cv2.bitwise_and(
+                np.where(parsing_result_filled == 4, 255, 0),
+                np.where(parsing_result != 4, 255, 0),
+            )
+            - (arm_mask * 255).astype(np.uint8)
+        )
+        contours, _ = cv2.findContours(
+            filled_hole.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_TC89_L1
+        )
+        refine_hole_mask = np.zeros_like(parsing_result, dtype=np.uint8)
+        for i in range(len(contours)):
+            if abs(cv2.contourArea(contours[i], True)) > 2000:
+                cv2.drawContours(refine_hole_mask, contours, i, color=255, thickness=-1)
+        refine_hole_mask = refine_hole_mask + (arm_mask * 255).astype(np.uint8)
+        parsing_result = np.where(refine_hole_mask, parsing_result, parsing_result_woarm)
+        parsing_result = parsing_result[1:-1, 1:-1]
 
-        img_bgr = image[:, :, ::-1].copy()
-        img_warped, center, scale = self._warp_to_schp_input(img_bgr)
-        img_tensor = img_warped.astype(np.float32) / 255.0
-        img_tensor = (img_tensor - np.array([0.406, 0.456, 0.485], dtype=np.float32)) / np.array([0.225, 0.224, 0.229], dtype=np.float32)
-        img_tensor = torch.from_numpy(img_tensor).permute(2, 0, 1).unsqueeze(0).float().to(self.device)
+        # LIP @ 473 for neck fusion
+        image_lip, c, s, w, h = self._prep_input(image, [473, 473])
+        lip_out = self.lip_session.run(None, {"input.1": image_lip})
+        upsample = torch.nn.Upsample(size=[473, 473], mode="bilinear", align_corners=True)
+        lip_logits = (
+            upsample(torch.from_numpy(lip_out[1][0]).unsqueeze(0))
+            .squeeze()
+            .permute(1, 2, 0)
+            .cpu()
+            .numpy()
+        )
+        lip_logits = self._transform_logits(lip_logits, c, s, w, h, input_size=[473, 473])
+        parsing_result_lip = np.argmax(lip_logits, axis=2)
+        neck_mask = np.logical_and(
+            np.logical_not((parsing_result_lip == 13).astype(np.float32)),
+            (parsing_result == 11).astype(np.float32),
+        )
+        parsing_result = np.where(neck_mask, 18, parsing_result)
 
-        with torch.no_grad():
-            output = self.model(img_tensor)
-            fusion_logits = output[0][-1]
-            fusion_logits = F.interpolate(fusion_logits, size=self.input_size, mode='bilinear', align_corners=True)
-            fusion_logits = fusion_logits.squeeze(0).permute(1, 2, 0).cpu().numpy()
-
-        logits = self._transform_logits_back(fusion_logits, center, scale, w, h)
-        parse_map = np.argmax(logits, axis=2)
-        return parse_map.astype(np.uint8)
+        # Remap ATR(+neck) → LIP-20 for the rest of NEW_ENGINE
+        return self._atr_to_lip(parsing_result)
 
     def get_region_mask(self, parse_map, labels):
         mask = np.zeros_like(parse_map, dtype=np.uint8)
@@ -588,15 +506,7 @@ class HairExtractor:
 
 
 class HandExtractor:
-    """Hand detection using MediaPipe or fallback."""
-    HAND_CONNECTIONS = [
-        (0, 1), (1, 2), (2, 3), (3, 4),
-        (0, 5), (5, 6), (6, 7), (7, 8),
-        (5, 9), (9, 10), (10, 11), (11, 12),
-        (9, 13), (13, 14), (14, 15), (15, 16),
-        (13, 17), (17, 18), (18, 19), (19, 20),
-        (0, 17),
-    ]
+    """Atomic hand masks: tight MediaPipe convex hull per hand (no SCHP pad)."""
 
     def __init__(self, device=DEVICE):
         self.device = device
@@ -607,11 +517,17 @@ class HandExtractor:
         try:
             import mediapipe as mp
             self.mp_hands = mp.solutions.hands
-            self.hands = self.mp_hands.Hands(static_image_mode=True, max_num_hands=2, min_detection_confidence=0.5)
-            log("MediaPipe Hands loaded")
+            self.hands = self.mp_hands.Hands(
+                static_image_mode=True,
+                max_num_hands=2,
+                model_complexity=1,
+                min_detection_confidence=0.35,
+                min_tracking_confidence=0.35,
+            )
+            log("MediaPipe Hands loaded (atomic hull mode)")
         except Exception as e:
             log(f"MediaPipe not available: {e}")
-            log("Using fallback hand detection.")
+            log("Using wrist/parse fallback for hands.")
         return self
 
     def unload(self):
@@ -621,86 +537,127 @@ class HandExtractor:
         self.mp_hands = None
         free_gpu_memory()
 
-    def _landmarks_to_mask(self, landmarks, shape):
+    @staticmethod
+    def _normalize_hand_label(label):
+        raw = (label or "").lower().replace(" ", "_")
+        if raw in {"left", "left_hand"}:
+            return "left_hand"
+        if raw in {"right", "right_hand"}:
+            return "right_hand"
+        return raw or "hand"
+
+    # MediaPipe Hands topology (21 landmarks).
+    _HAND_CONNECTIONS = (
+        (0, 1), (1, 2), (2, 3), (3, 4),
+        (0, 5), (5, 6), (6, 7), (7, 8),
+        (0, 9), (9, 10), (10, 11), (11, 12),
+        (0, 13), (13, 14), (14, 15), (15, 16),
+        (0, 17), (17, 18), (18, 19), (19, 20),
+        (5, 9), (9, 13), (13, 17), (5, 17),
+    )
+    _PALM_IDX = (0, 1, 2, 5, 9, 13, 17)
+
+    @classmethod
+    def _tight_hull_from_landmarks(cls, landmarks, shape):
+        """Atomic hand silhouette that follows fingers (not a webbing-filled convex hull).
+
+        Full convex hull traps shirt pixels between spread fingers over the torso,
+        which becomes blue ghosting after try-on. We fill the palm hull and thick
+        finger bones so the hand stays one unit without sealing garment webbing.
+        """
         h, w = shape
         mask = np.zeros((h, w), dtype=np.uint8)
-        pts = landmarks.astype(np.int32)
+        pts = np.asarray(landmarks, dtype=np.float32).reshape(-1, 2)
+        if len(pts) < 3:
+            return mask
+        pts[:, 0] = np.clip(pts[:, 0], 0, w - 1)
+        pts[:, 1] = np.clip(pts[:, 1], 0, h - 1)
+        ipt = pts.astype(np.int32)
 
-        palm_w = float(np.linalg.norm(landmarks[5] - landmarks[17])) if len(landmarks) > 17 else 30.0
-        thickness = max(1, int(palm_w * 0.10))
-        radius = max(1, int(palm_w * 0.08))
+        # Palm as one filled unit.
+        palm = ipt[list(cls._PALM_IDX)]
+        if len(palm) >= 3:
+            cv2.fillConvexPoly(mask, cv2.convexHull(palm), 255)
 
-        for a, b in self.HAND_CONNECTIONS:
-            if a < len(pts) and b < len(pts):
-                cv2.line(mask, tuple(pts[a]), tuple(pts[b]), 255, thickness)
+        # Finger thickness from hand scale (wrist→middle MCP).
+        scale = float(np.linalg.norm(pts[9] - pts[0])) if len(pts) > 9 else 40.0
+        bone_t = max(6, int(round(scale * 0.22)))
+        tip_r = max(5, int(round(scale * 0.14)))
+        for a, b in cls._HAND_CONNECTIONS:
+            if a < len(ipt) and b < len(ipt):
+                cv2.line(mask, tuple(ipt[a]), tuple(ipt[b]), 255, bone_t, cv2.LINE_AA)
+        for i in (4, 8, 12, 16, 20):
+            if i < len(ipt):
+                cv2.circle(mask, tuple(ipt[i]), tip_r, 255, -1, cv2.LINE_AA)
 
-        for p in pts:
-            cv2.circle(mask, tuple(p), radius, 255, -1)
-
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        mask = cv2.morphologyEx(
+            mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), 1
+        )
         return mask
 
-    def _fallback_hands(self, image, keypoints=None, parse_map=None):
-        h, w = image.shape[:2]
-        hands_data = {"left_hand": None, "right_hand": None, "masks": {}}
+    def _fallback_wrist_hand(self, parse_map, keypoints, side, parse_label):
+        """Tiny wrist disk ∩ distal parse arm — only if MediaPipe misses a hand."""
+        h, w = parse_map.shape[:2]
+        mask = np.zeros((h, w), dtype=np.uint8)
         if keypoints is None or len(keypoints) < 11:
-            return hands_data
-
-        for side, wrist_idx, shoulder_idx, parse_label in [
-            ("left_hand", 9, 5, 14),
-            ("right_hand", 10, 6, 15),
-        ]:
-            wrist = keypoints[wrist_idx]
-            shoulder = keypoints[shoulder_idx]
-            if wrist[0] <= 0 or wrist[1] <= 0:
-                continue
-
-            mask = np.zeros((h, w), dtype=np.uint8)
-            if parse_map is not None:
-                arm_mask = (parse_map == parse_label).astype(np.uint8) * 255
-                arm_vec = wrist.astype(np.float32) - shoulder.astype(np.float32)
-                denom = float(np.dot(arm_vec, arm_vec))
-                if denom > 1.0 and np.sum(arm_mask > 0) > 0:
-                    ys, xs = np.where(arm_mask > 0)
-                    points = np.stack([xs, ys], axis=1).astype(np.float32)
-                    rel = points - shoulder[None, :]
-                    t = np.sum(rel * arm_vec[None, :], axis=1) / denom
-                    keep = t >= 0.78
-                    mask[ys[keep], xs[keep]] = 255
-
-            if np.sum(mask > 0) == 0:
-                rx = max(4, int(w * 0.015))
-                ry = max(4, int(h * 0.018))
-                center = (int(wrist[0]), int(wrist[1]))
-                cv2.ellipse(mask, center, (rx, ry), 0, 0, 360, 255, -1)
-
-            hands_data["masks"][side] = mask
-        return hands_data
+            return mask
+        shoulder = keypoints[5 if side == "left" else 6].astype(np.float32)
+        wrist = keypoints[9 if side == "left" else 10].astype(np.float32)
+        if shoulder[0] <= 0 or wrist[0] <= 0:
+            return mask
+        arm = (parse_map == parse_label).astype(np.uint8) * 255
+        arm_len = float(np.linalg.norm(wrist - shoulder))
+        r = max(10, int(arm_len * 0.10))
+        disk = np.zeros((h, w), dtype=np.uint8)
+        cv2.circle(disk, (int(wrist[0]), int(wrist[1])), r, 255, -1)
+        if arm_len > 1.0:
+            unit = (wrist - shoulder) / arm_len
+            tip = (wrist + unit * max(10.0, arm_len * 0.08)).astype(np.int32)
+            cv2.circle(disk, (int(tip[0]), int(tip[1])), r, 255, -1)
+        if np.count_nonzero(arm) > 0:
+            mask = cv2.bitwise_and(disk, arm)
+        else:
+            mask = disk
+        clothes = ((parse_map == 5) | (parse_map == 6) | (parse_map == 7)).astype(np.uint8) * 255
+        return cv2.bitwise_and(mask, cv2.bitwise_not(clothes))
 
     def extract(self, image, keypoints=None, parse_map=None):
+        """Atomic hands: MediaPipe hull only. Parse/wrist is fallback if MP misses."""
         if self.hands is None:
             self.load()
-        if self.hands is None:
-            return self._fallback_hands(image, keypoints, parse_map=parse_map)
+
         h, w = image.shape[:2]
-        results = self.hands.process(image)
         hands_data = {"left_hand": None, "right_hand": None, "masks": {}}
-        if results.multi_hand_landmarks:
-            for hand_landmarks, handedness in zip(results.multi_hand_landmarks, results.multi_handedness):
-                hand_label = handedness.classification[0].label.lower().replace(" ", "_")
-                landmarks = []
-                for lm in hand_landmarks.landmark:
-                    landmarks.append([lm.x * w, lm.y * h])
-                landmarks = np.array(landmarks)
-                hands_data[hand_label] = landmarks
-                mask = self._landmarks_to_mask(landmarks, (h, w))
-                hands_data["masks"][hand_label] = mask
-        if len(hands_data["masks"]) < 2 and keypoints is not None:
-            fallback = self._fallback_hands(image, keypoints, parse_map=parse_map)
-            for key, mask in fallback["masks"].items():
-                if key not in hands_data["masks"]:
-                    hands_data["masks"][key] = mask
+
+        if self.hands is not None:
+            results = self.hands.process(image)
+            if results.multi_hand_landmarks:
+                for hand_landmarks, handedness in zip(
+                    results.multi_hand_landmarks, results.multi_handedness
+                ):
+                    hand_label = self._normalize_hand_label(
+                        handedness.classification[0].label
+                    )
+                    landmarks = np.array(
+                        [[lm.x * w, lm.y * h] for lm in hand_landmarks.landmark]
+                    )
+                    hands_data[hand_label] = landmarks
+                    # Atomic unit: hull alone — do NOT OR with SCHP arm/forearm.
+                    hull = self._tight_hull_from_landmarks(landmarks, (h, w))
+                    prev = hands_data["masks"].get(hand_label)
+                    if prev is None or np.count_nonzero(hull) > np.count_nonzero(prev):
+                        hands_data["masks"][hand_label] = hull
+
+        # Fallback only for missing sides (pocket / occlusion).
+        if parse_map is not None and keypoints is not None:
+            for side, lbl in (("left", 14), ("right", 15)):
+                key = f"{side}_hand"
+                if key in hands_data["masks"] and np.count_nonzero(hands_data["masks"][key]) > 30:
+                    continue
+                fb = self._fallback_wrist_hand(parse_map, keypoints, side, lbl)
+                if np.count_nonzero(fb) > 15:
+                    hands_data["masks"][key] = fb
+
         return hands_data
 
     def visualize(self, image, hands_data, save_path=None):

@@ -1,154 +1,148 @@
-# VTON Pipeline - Stages 1-3 (6GB GPU Optimized)
+# NEW_ENGINE — VTON Preprocessing (Stages 1–3)
 
-Virtual Try-On preprocessing pipeline with smart mask generation.
+Person/garment understanding and smart inpaint-mask generation for the
+GlamTech hybrid virtual try-on pipeline. NEW_ENGINE produces the masks and
+attributes; `glamtech-vton` consumes them and runs IDM-VTON (Stage 4) and
+compositing (Stage 5).
 
-## Architecture
+## Complete Pipeline Architecture
 
 ```
-Stage 1: Person Understanding
-  |-- SCHP Person Parsing (semantic segmentation)
-  |-- DWPose Estimation (2D keypoints)
-  |-- InsightFace (face detection + landmarks)
-  |-- Hair Extraction (SCHP + color refinement)
-  |-- Hand Detection (MediaPipe)
-
-Stage 2: Garment Understanding
-  |-- GrabCut + border/background prior segmentation (garment mask)
-  |-- Florence-2 captioning when its compatible runtime is available
-  |-- Shape-based category, sleeve, neck, and length fallback otherwise
-
-Stage 3: Smart Mask Generator
-  |-- PROTECTED mask (face, hair, hands, arms, legs)
-  |-- GARMENT REGION mask (based on garment type)
-  |-- EDITABLE mask (garment region - protected)
+                       ┌──────────────────────────────┐
+ person image ───────► │ STAGE 1: Person Understanding │
+                       │  • SCHP LIP parsing (20 labels)│
+                       │  • DWPose 2D keypoints         │
+                       │  • InsightFace face bbox/lms   │
+                       │  • Hair mask (SCHP + color)    │
+                       │  • MediaPipe tight hand hulls  │
+                       └───────────────┬───────────────┘
+                                       │ parse_map, keypoints,
+                                       │ face, hair, hands
+                       ┌───────────────▼───────────────┐
+ garment image ──────► │ STAGE 2: Garment Understanding │
+                       │  • Letterboxed load (no crop,  │
+                       │    no stretch — logos intact)  │
+                       │  • BiRefNet segmentation       │
+                       │    (rembg → GrabCut fallbacks) │
+                       │  • Florence-2 attributes       │
+                       │    (category/sleeve/neck) with │
+                       │    shape-based fallback        │
+                       └───────────────┬───────────────┘
+                                       │ garment mask, RGBA,
+                                       │ attributes
+                       ┌───────────────▼───────────────┐
+                       │ STAGE 3: Smart Mask Generator  │
+                       │  • PROTECTED: face, hair, hands│
+                       │    distal arms per sleeve type │
+                       │  • GARMENT REGION by category  │
+                       │    + old-sleeve clear corridor │
+                       │  • Neck always EDITABLE (target│
+                       │    garment defines neckline)   │
+                       │  • HARD category restriction:  │
+                       │    upper never edits legs/pants│
+                       │    lower never edits torso/arms│
+                       │  • EDITABLE = region − protected│
+                       └───────────────┬───────────────┘
+                                       │ final_mask, tight_hand_mask,
+                                       │ distal_arm_protect, attrs
+                  ┌────────────────────▼─────────────────────┐
+                  │ glamtech-vton bridge (new_engine_bridge)  │
+                  │  remaps masks to 768×1024, re-asserts     │
+                  │  protected zones after resize/dilation    │
+                  └────────────────────┬─────────────────────┘
+                       ┌───────────────▼───────────────┐
+                       │ STAGE 4: IDM-VTON (SDXL)       │
+                       │  inpaints EDITABLE region only │
+                       └───────────────┬───────────────┘
+                       ┌───────────────▼───────────────┐
+                       │ STAGE 5: Parsing Composite     │
+                       │  • union blend (old ∩ mask ∪ new)│
+                       │  • identity protect (face/hair/ │
+                       │    hands)                       │
+                       │  • GHOST ERASER: color-matched  │
+                       │    old-garment fringes outside  │
+                       │    the union are inpainted away │
+                       │  • tight-hand paste-back (0px   │
+                       │    dilation — no finger bleed)  │
+                       └────────────────────────────────┘
 ```
 
-## Installation
+## Stage details
 
-```bash
-pip install -r requirements.txt
-```
+### Stage 1 — Person understanding (`person_extractor.py`)
+- **SCHP (LIP)** semantic parse: hair, face, upper clothes, coat, dress,
+  pants, skirt, arms, legs, shoes.
+- **DWPose** keypoints drive sleeve cutoffs, collar ROI, and arm corridors.
+- **MediaPipe hands** produce atomic tight hand hulls — protected as one
+  unit so fingers over the garment are never shredded.
+- Results are cached per image hash (`PERSON_CACHE_VERSION`).
+
+### Stage 2 — Garment understanding (`garment_extractor.py`)
+- Images are **letterboxed** to 384×512 (aspect preserved, median border
+  color padding). Prints and logos keep their true position and shape.
+- **BiRefNet** (`ZhengPeng7/BiRefNet`, 1024px inference) is the primary
+  segmenter — it reliably separates white/pale garments from white
+  backgrounds. Fallback order: rembg → GrabCut with background prior.
+- **Florence-2** captioning extracts category / sleeve / neck; a geometric
+  shape analyzer is used when Florence-2 cannot load.
+- Results are cached per image hash (`GARMENT_CACHE_VERSION`).
+
+### Stage 3 — Smart mask generation (`mask_generator.py`)
+- **Editable follows the target garment**, not the current clothing:
+  sleeve cutoff ratios (sleeveless 0.0 → full 1.0) decide how much arm is
+  paintable; old longer sleeves beyond the cutoff are cleared so IDM can
+  reveal skin.
+- **Neck is always editable** for upper garments — the target garment
+  defines the neckline (fixes ghost collars and locked necklines).
+- **Hard category restriction**: an upper-body garment can never paint
+  legs/pants/skirt/shoes pixels; a lower-body garment can never paint
+  torso/arm pixels. The restriction is re-asserted after every dilation
+  and refinement step.
+- Exports `distal_arm_protect` and `tight_hand_mask` so the bridge can
+  re-carve protected pixels after resizing to IDM resolution.
+
+## How IDM-VTON is controlled
+
+IDM-VTON (in `glamtech-vton`) is steered by four levers:
+
+| Lever | Where | Effect |
+|---|---|---|
+| Inpaint mask | NEW_ENGINE `final_mask` via bridge | The only pixels IDM may change. Everything about ghosting/bleed control starts here. |
+| Prompts | `app/models/idm_vton_engine.py` | Positive prompt demands exact logo/print/texture placement; negative prompt bans tattoos, body art, duplicate collars/hems, altered logos. |
+| Garment reference | `_isolate_garment` + `_prepare_garment` | Background removed (rembg → BiRefNet), letterboxed onto neutral gray — DINOv2/IP-Adapter sees the full, undistorted garment. |
+| Sampler params | API request | `num_inference_steps` (30 default), `guidance_scale` (2.0), `seed`. Higher guidance = stronger prompt adherence; retries bump the seed. |
 
 ## Usage
 
-### Run all stages:
 ```bash
-python pipeline.py --person person.jpg --garment shirt.jpg
+pip install -r requirements.txt
+
+# All three stages
+python pipeline.py --person inputs/person1.jpg --garment inputs/garment.jpg
+
+# As used by the hybrid server (JSON manifest output)
+python run_all_models.py --person p.jpg --garment g.jpg --output out_dir
 ```
 
-### Test individual stages:
-
-**Stage 1 only (Person):**
-```bash
-python test_stage1.py person.jpg
-```
-
-**Stage 2 only (Garment):**
-```bash
-python test_stage2.py shirt.jpg
-```
-
-### Run with custom output:
-```bash
-python pipeline.py -p person.jpg -g shirt.jpg -o ./my_output
-```
-
-## Output Structure
+## Output structure
 
 ```
-output/
-|-- person_garment/
-    |-- stage1_person/
-    |   |-- 01_parsing.png
-    |   |-- 02_pose.png
-    |   |-- 03_face.png
-    |   |-- 04_hair.png
-    |   |-- 05_hands.png
-    |   |-- 06_combined_protected.png
-    |-- stage2_garment/
-    |   |-- 01_segmentation.png
-    |   |-- 02_attributes.png
-    |   |-- 03_garment_rgba.png
-    |-- stage3_mask/
-        |-- 01_protected_mask.png
-        |-- 02_editable_mask.png
-        |-- 03_composite_mask.png
-        |-- 04_final_mask.png
-        |-- 05_object_protection_mask.png  # only when an object is detected
-        |-- editable_mask.npy
-        |-- final_mask.npy
-        |-- protected_mask.npy
+output/<person>_<garment>/
+├── stage1_person/   01_parsing.png … 05_hands.png
+├── stage2_garment/  01_segmentation.png, 03_garment_rgba.png
+└── stage3_mask/     01_protected_mask.png, 02_editable_mask.png,
+                     04_final_mask.png, 06_tight_hand_mask.png,
+                     07_distal_arm_protect.png, mask_visualization.png,
+                     *.npy (exact binary masks for the bridge)
 ```
 
-## GPU Memory Management
+## GPU memory
 
-The pipeline uses **sequential model loading** to fit in 6GB:
-- Stage 1 models loaded -> processed -> unloaded
-- Stage 2 models loaded -> processed -> unloaded
-- Stage 3 is rule-based (no models needed)
+Models load sequentially and unload after each stage (fits 6 GB GPUs;
+BiRefNet peaks ~2.5 GB during Stage 2).
 
-Peak GPU usage: ~2GB per stage
+## Cache versioning
 
-## Model Downloads
-
-Models are auto-downloaded on first run:
-- SCHP: ~200MB
-- DWPose: ~150MB
-- InsightFace: ~300MB
-- SAM2 weight: ~200MB (downloaded but not used until a SAM2 predictor integration is added)
-- Florence-2: ~500MB (optional; requires `transformers>=4.40,<4.42`,
-  `einops`, `timm`, and a supported attention runtime; the shape-based fallback
-  is used if it cannot initialize).
-
-## Mask Accuracy Notes
-
-- Stage 3 intersects every editable result with the SCHP person silhouette
-  and semantic garment labels. It does not dilate or blur that boundary, so it
-  cannot add pixels outside the parsed body/clothing region.
-- Face, hair, hands, exposed arms, and a face/pose-defined neck corridor are
-  subtracted from the editable region. The neck corridor remains protected
-  even when SCHP assigns exposed neck skin to `upper_clothes`.
-- Long sleeves are editable only when the detected garment is a full-sleeve
-  type. The sleeve classifier uses actual edge reach; it no longer mistakes a
-  straight-cut long sleeve for sleeveless merely because the shoulders do not
-  flare.
-- The previous image-only phone heuristic is disabled by default because it
-  could remove valid garment pixels. Enable it only after replacing it with a
-  trained object detector.
-- Garment cutout quality still depends on its photograph. The current fallback
-  assumes a single, centered garment with visible background contrast; SAM2 is
-  not yet integrated despite the downloaded checkpoint.
-
-## Next Steps for IDM-VTON Integration
-
-The generated masks are ready for IDM-VTON:
-- `final_mask.npy` (also saved as `editable_mask.npy`) -> inpaint mask
-- `person.jpg` + `garment.jpg` + `final_mask.npy` -> IDM-VTON input
-## Stage 4: OOTDiffusion generation
-
-OOTDiffusion has been cloned to `vton_local_test/OOTDiffusion`. Its supported
-CLI generates its own OpenPose/human-parsing mask; it **does not consume** this
-project's `final_mask.npy`. The Stage 3 mask is therefore retained for an
-IDM-VTON-style inpainting backend rather than passed to OOTDiffusion unused.
-
-Before running Stage 4, download OOTDiffusion's `ootd`, `humanparsing`,
-`openpose`, and `clip-vit-large-patch14` checkpoints into
-`vton_local_test/OOTDiffusion/checkpoints/`, and install the exact upstream
-runtime in a separate compatible environment. The upstream project has only
-been tested on Linux; its dependencies have not been installed into this
-project's 6 GB CUDA environment.
-
-Run its supported interface with the guarded launcher:
-
-```bash
-python run_ootdiffusion.py \
-  --person inputs/person1.png \
-  --garment inputs/garment2.png \
-  --category upper \
-  --output output/ootdiffusion
-```
-
-Use `--model-type hd --category upper` for the VITON-HD upper-body model. Use
-`--model-type dc` with `upper`, `lower`, or `dress` for Dress Code.
-
-# NEW_ENGINE
+`PERSON_CACHE_VERSION` / `GARMENT_CACHE_VERSION` in `config.py` must be
+bumped whenever inference or masking rules change, otherwise stale cached
+masks will silently be reused.

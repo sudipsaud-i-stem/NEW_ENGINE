@@ -13,6 +13,10 @@ models/
 # Local test/source images; do not publish personal or licensed assets by default
 inputs/
 
+# Local dependency checkout and vendored parser weights (multi-GB)
+.deps/
+humanparsing/
+
 # Editor and OS files
 .vscode/
 .zed/
