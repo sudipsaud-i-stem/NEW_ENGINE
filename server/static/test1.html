@@ -1,0 +1,543 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Test1 — NEW_ENGINE + IDM Hybrid</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0a1018;
+      --panel: #121a24;
+      --panel-2: #182230;
+      --line: #2a3a4f;
+      --text: #eef3ff;
+      --muted: #93a1b8;
+      --blue: #6ea8fe;
+      --green: #48d597;
+      --amber: #f8c35e;
+      --red: #ff7b86;
+      --teal: #3ecfcf;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at top left, #163042 0, var(--bg) 480px);
+      color: var(--text);
+      font: 15px/1.5 "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+    }
+    header, main { width: min(1240px, calc(100% - 32px)); margin: auto; }
+    header { padding: 30px 0 18px; }
+    h1, h2, h3, p { margin-top: 0; }
+    h1 { margin-bottom: 6px; font-size: clamp(22px, 3.6vw, 34px); }
+    h2 { font-size: 18px; }
+    h3 { margin-bottom: 5px; font-size: 15px; }
+    .muted, small { color: var(--muted); }
+    a { color: var(--teal); }
+    .badge {
+      display: inline-block;
+      margin-left: 8px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: #1a3d3d;
+      color: var(--teal);
+      font-size: 12px;
+      font-weight: 700;
+      vertical-align: middle;
+    }
+    .card {
+      margin-bottom: 18px;
+      padding: 20px;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      background: color-mix(in srgb, var(--panel) 94%, transparent);
+      box-shadow: 0 16px 45px #0004;
+    }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    label { display: block; margin-bottom: 5px; color: var(--muted); font-size: 13px; }
+    input, select, button {
+      width: 100%;
+      min-height: 42px;
+      padding: 9px 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #0a0f18;
+      color: var(--text);
+      font: inherit;
+    }
+    button { border: 0; background: #1f8a8a; cursor: pointer; font-weight: 700; }
+    button.secondary { border: 1px solid var(--line); background: var(--panel-2); }
+    button:disabled { cursor: wait; opacity: .55; }
+    .actions { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+    .actions button { width: auto; min-width: 150px; }
+    .preview, .compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    figure { margin: 0; }
+    figure img {
+      display: block;
+      width: 100%;
+      max-height: 520px;
+      object-fit: contain;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      background: #070a10;
+    }
+    figcaption { padding-top: 6px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+    .status {
+      display: none;
+      margin-bottom: 18px;
+      padding: 13px 16px;
+      border: 1px solid #315ca5;
+      border-radius: 12px;
+      background: #10244a;
+    }
+    .status.ok { border-color: #237850; background: #0e3528; }
+    .status.error { border-color: #933946; background: #421821; }
+    .timeline { display: grid; gap: 12px; }
+    .stage {
+      display: grid;
+      grid-template-columns: 46px minmax(0, 1fr);
+      gap: 12px;
+    }
+    .number {
+      display: grid;
+      width: 42px;
+      height: 42px;
+      place-items: center;
+      border: 2px solid var(--line);
+      border-radius: 50%;
+      color: var(--muted);
+      font-weight: 800;
+    }
+    .stage.running .number { border-color: var(--blue); color: var(--blue); }
+    .stage.success .number { border-color: var(--green); color: var(--green); }
+    .stage.warning .number { border-color: var(--amber); color: var(--amber); }
+    .stage.error .number { border-color: var(--red); color: var(--red); }
+    .stage-body { padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-2); }
+    .stage-head { display: flex; align-items: start; justify-content: space-between; gap: 10px; }
+    .pill {
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #263248;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 800;
+      text-transform: uppercase;
+    }
+    .success .pill { color: var(--green); }
+    .warning .pill { color: var(--amber); }
+    .error .pill { color: var(--red); }
+    .running .pill { color: var(--blue); }
+    .stage-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 12px; }
+    .stage-images img { height: 250px; object-fit: contain; }
+    .facts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+    .fact { padding: 4px 8px; border-radius: 7px; background: #0d131e; color: var(--muted); font-size: 12px; }
+    .metric {
+      padding: 14px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #0d1520;
+    }
+    .metric strong { display: block; font-size: 22px; margin-top: 4px; color: var(--teal); }
+    .flow {
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      margin: 10px 0 0; font-size: 13px; color: var(--muted);
+    }
+    .flow span {
+      padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: #0d1520;
+    }
+    .flow .ne { border-color: #2a6a6a; color: var(--teal); }
+    .flow .gt { border-color: #3a5080; color: var(--blue); }
+    pre {
+      max-height: 430px;
+      overflow: auto;
+      padding: 14px;
+      border-radius: 10px;
+      background: #060910;
+      color: #b9c8e3;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    @media (max-width: 760px) {
+      .grid, .grid.three, .grid.four, .preview, .compare { grid-template-columns: 1fr; }
+      .actions { flex-direction: column; }
+      .actions button { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Test1 Hybrid Pipeline <span class="badge">NEW_ENGINE → IDM</span></h1>
+    <p class="muted">
+      Stages 1–3 from <strong>NEW_ENGINE</strong> (person / garment / smart mask), then stages 4–5 from
+      <strong>glamtech-vton</strong> (IDM-VTON + union blend). Normal pipeline stays at
+      <a href="/test">/test</a>.
+    </p>
+    <div class="flow">
+      <span class="ne">1 Person</span><span class="ne">2 Garment</span><span class="ne">3 Smart mask</span>
+      <span>→</span>
+      <span class="gt">4 IDM-VTON</span><span class="gt">5 Union blend</span>
+      <span class="gt">6 Resize</span><span class="gt">7 Quality</span>
+      <span class="gt">8 Analysis</span>
+    </div>
+  </header>
+  <main>
+    <section class="card">
+      <h2>1. Server connection</h2>
+      <div class="grid">
+        <div>
+          <label for="apiBase">API base URL</label>
+          <input id="apiBase" type="url" placeholder="http://localhost:8000">
+        </div>
+        <div>
+          <label>Server state</label>
+          <input id="serverState" value="Not checked" readonly>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="checkBtn" class="secondary" type="button">Check health</button>
+        <a class="muted" href="/test" style="align-self:center">Open normal /test dashboard</a>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Inputs and inference settings</h2>
+      <div class="grid">
+        <div>
+          <label for="person">Person image</label>
+          <input id="person" type="file" accept="image/*">
+        </div>
+        <div>
+          <label for="garment">Garment image</label>
+          <input id="garment" type="file" accept="image/*">
+        </div>
+      </div>
+      <div id="inputPreview" class="preview" style="display:none; margin-top:14px"></div>
+      <div class="grid three" style="margin-top:14px">
+        <div>
+          <label for="category">Category (overridden by NEW_ENGINE if detected)</label>
+          <select id="category">
+            <option value="upper_body">Upper body</option>
+            <option value="lower_body">Lower body</option>
+            <option value="dresses">Dress</option>
+            <option value="saree">Saree</option>
+            <option value="lehenga">Lehenga</option>
+          </select>
+        </div>
+        <div>
+          <label for="steps">Denoising steps</label>
+          <input id="steps" type="number" min="20" max="100" value="30">
+        </div>
+        <div>
+          <label for="seed">Seed</label>
+          <input id="seed" type="number" value="42">
+        </div>
+        <div>
+          <label for="guidance">Guidance scale</label>
+          <input id="guidance" type="number" min="1" max="20" step="0.1" value="2.0">
+        </div>
+        <div>
+          <label for="upscale">Input enhancement</label>
+          <select id="upscale">
+            <option value="false">Off</option>
+            <option value="true">On</option>
+          </select>
+        </div>
+        <div>
+          <label for="faceRestore">Face restoration</label>
+          <select id="faceRestore">
+            <option value="false">Off</option>
+            <option value="true">On</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-top:14px">
+        <label for="description">Garment description (optional)</label>
+        <input id="description" type="text" placeholder="Example: navy full-sleeve varsity jacket">
+      </div>
+      <div class="actions">
+        <button id="runBtn" type="button">Start hybrid try-on</button>
+      </div>
+    </section>
+
+    <div id="status" class="status"></div>
+
+    <section id="analysisCard" class="card" style="display:none">
+      <h2>3. Output analysis</h2>
+      <p class="muted">Mask stats from NEW_ENGINE stage 3 and final hybrid quality.</p>
+      <div id="metrics" class="grid four" style="margin-bottom:14px"></div>
+      <div id="analysisPanel" class="compare"></div>
+      <div id="analysisArtifacts" class="stage-images" style="margin-top:14px"></div>
+      <pre id="analysisJson" style="margin-top:14px">No analysis yet.</pre>
+    </section>
+
+    <section id="resultCard" class="card" style="display:none">
+      <h2>4. Before and final result</h2>
+      <div id="compare" class="compare"></div>
+    </section>
+
+    <section class="card">
+      <h2>5. Step-by-step outputs</h2>
+      <p class="muted">Stages 1–3 are NEW_ENGINE artifacts; 4–7 continue on glamtech IDM.</p>
+      <div id="timeline" class="timeline"></div>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary>Raw API response and activity log</summary>
+        <pre id="activity">Dashboard ready.</pre>
+        <pre id="raw">No job response yet.</pre>
+      </details>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const EXPECTED_STAGES = [
+      [1, "NEW_ENGINE Person", "SCHP parse, DWPose, face/hair/hands."],
+      [2, "NEW_ENGINE Garment", "Garment segmentation + Florence attributes (sleeve/neck)."],
+      [3, "NEW_ENGINE Smart Mask", "Dynamic editable/protected mask for IDM-VTON."],
+      [4, "IDM-VTON generation", "Garment transfer on 768×1024 using the NEW_ENGINE inpaint mask."],
+      [5, "Union-mask blend", "Paste generated garment onto original; protect identity."],
+      [6, "Original-size output", "Lanczos back to exact original dimensions."],
+      [7, "Quality check", "Score and optional retry."],
+      [8, "Output analysis", "Side-by-side person / mask overlay / final."]
+    ];
+    const state = { personUrl: null, garmentUrl: null, lastJob: null, timer: null, started: 0 };
+
+    function base() {
+      return ($("apiBase").value.trim() || location.origin).replace(/\/+$/, "");
+    }
+    function outputUrl(path) {
+      if (!path) return "";
+      if (/^(https?:|blob:|data:)/i.test(path)) return path;
+      return `${base()}${path.startsWith("/") ? "" : "/"}${path}`;
+    }
+    function escapeHtml(value) {
+      return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      })[c]);
+    }
+    function log(message) {
+      $("activity").textContent = `[${new Date().toLocaleTimeString()}] ${message}\n${$("activity").textContent}`;
+    }
+    function showStatus(message, type = "") {
+      const node = $("status");
+      node.style.display = "block";
+      node.className = `status ${type}`;
+      node.textContent = message;
+    }
+    async function jsonFetch(path, options) {
+      const response = await fetch(`${base()}${path}`, options);
+      const text = await response.text();
+      let data;
+      try { data = JSON.parse(text); } catch { throw new Error(text || `HTTP ${response.status}`); }
+      if (!response.ok) {
+        const detail = data.detail?.message || data.detail || data.error;
+        throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail || data));
+      }
+      return data;
+    }
+    function previewInputs() {
+      const person = $("person").files[0];
+      const garment = $("garment").files[0];
+      if (state.personUrl) URL.revokeObjectURL(state.personUrl);
+      if (state.garmentUrl) URL.revokeObjectURL(state.garmentUrl);
+      state.personUrl = person ? URL.createObjectURL(person) : null;
+      state.garmentUrl = garment ? URL.createObjectURL(garment) : null;
+      $("inputPreview").style.display = person || garment ? "grid" : "none";
+      $("inputPreview").innerHTML = [
+        person && `<figure><img src="${state.personUrl}" alt="Person"><figcaption>Person: ${escapeHtml(person.name)}</figcaption></figure>`,
+        garment && `<figure><img src="${state.garmentUrl}" alt="Garment"><figcaption>Garment: ${escapeHtml(garment.name)}</figcaption></figure>`
+      ].filter(Boolean).join("");
+    }
+    function imageFigure(path, label) {
+      if (!path) return "";
+      return `<figure><a href="${escapeHtml(outputUrl(path))}" target="_blank" rel="noreferrer"><img src="${escapeHtml(outputUrl(path))}" alt="${escapeHtml(label)}" loading="lazy"></a><figcaption>${escapeHtml(label)}</figcaption></figure>`;
+    }
+    function stageImages(stage) {
+      const items = [];
+      if (stage.output_image) items.push([stage.output_image, "Main stage output"]);
+      if (stage.details?.garment_image) items.push([stage.details.garment_image, "Garment input"]);
+      for (const [name, path] of Object.entries(stage.details?.maps || {})) {
+        items.push([path, stage.details?.labels?.[name] || name.replaceAll("_", " ")]);
+      }
+      if (stage.details?.keep_mask) items.push([stage.details.keep_mask, "Blend keep mask"]);
+      const seen = new Set();
+      return items.filter(([path]) => path && !seen.has(path) && seen.add(path))
+        .map(([path, label]) => imageFigure(path, label)).join("");
+    }
+    function renderTimeline(stages = [], progress = "") {
+      const activeMatch = progress.match(/Stage\s+(\d+)/i);
+      const activeNumber = activeMatch ? Number(activeMatch[1]) : null;
+      const byNumber = new Map();
+      stages.forEach((stage) => {
+        if (!byNumber.has(stage.stage)) byNumber.set(stage.stage, []);
+        byNumber.get(stage.stage).push(stage);
+      });
+      $("timeline").innerHTML = EXPECTED_STAGES.map(([number, title, explanation]) => {
+        const records = byNumber.get(number) || [];
+        if (!records.length) {
+          const running = number === activeNumber || (number <= 3 && /NEW_ENGINE/i.test(progress));
+          return `<article class="stage ${running ? "running" : ""}">
+            <div class="number">${number}</div>
+            <div class="stage-body"><div class="stage-head"><h3>${title}</h3><span class="pill">${running ? "running" : "waiting"}</span></div>
+            <p class="muted">${explanation}</p></div></article>`;
+        }
+        return records.map((stage, index) => {
+          const status = stage.status || "success";
+          const details = Object.entries(stage.details || {}).filter(([, value]) =>
+            ["string", "number", "boolean"].includes(typeof value) && !String(value).match(/\.(png|jpe?g|webp)$/i)
+          );
+          return `<article class="stage ${escapeHtml(status)}">
+            <div class="number">${number}</div>
+            <div class="stage-body">
+              <div class="stage-head"><div><h3>${escapeHtml(stage.name || title)}${records.length > 1 ? ` — attempt ${index + 1}` : ""}</h3>
+              <small>${escapeHtml(explanation)}</small></div><span class="pill">${escapeHtml(status)}</span></div>
+              <p>${escapeHtml(stage.analysis || "")}</p>
+              <div class="facts"><span class="fact">${Math.round(stage.duration_ms || 0)} ms</span>${details.map(([key, value]) =>
+                `<span class="fact">${escapeHtml(key)}: ${escapeHtml(value)}</span>`).join("")}</div>
+              <div class="stage-images">${stageImages(stage)}</div>
+            </div>
+          </article>`;
+        }).join("");
+      }).join("");
+    }
+    function renderAnalysis(job) {
+      const analysis = job.metadata?.analysis || job.analysis || {};
+      const ne = analysis.new_engine || {};
+      const arts = analysis.artifacts || {};
+      const has = Object.keys(analysis).length > 0 || Object.keys(arts).length > 0;
+      if (!has && job.status !== "completed") return;
+      $("analysisCard").style.display = "block";
+      $("metrics").innerHTML = [
+        ["Editable %", ne.editable_pct ?? "—"],
+        ["Protected %", ne.protected_pct ?? "—"],
+        ["Sleeve", ne.sleeve ?? "—"],
+        ["Neck", ne.neck ?? "—"],
+        ["NE category", ne.garment_category ?? "—"],
+        ["Mapped category", analysis.mapped_category ?? "—"],
+        ["Quality", job.quality_score != null ? Number(job.quality_score).toFixed(3) : "—"],
+        ["Mode", job.metadata?.pipeline_mode || analysis.pipeline || "hybrid"]
+      ].map(([label, value]) =>
+        `<div class="metric"><span class="muted">${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`
+      ).join("");
+
+      const panel = arts.analysis_panel;
+      const maskViz = arts.mask_visualization;
+      $("analysisPanel").innerHTML = [
+        panel && imageFigure(panel, "Analysis panel (person | mask | final)"),
+        maskViz && imageFigure(maskViz, "NEW_ENGINE mask visualization"),
+        arts.vton_inpaint_mask && imageFigure(arts.vton_inpaint_mask, "IDM inpaint mask 768×1024"),
+        arts.final_mask && imageFigure(arts.final_mask, "Final editable mask")
+      ].filter(Boolean).join("") || "<p class='muted'>Waiting for analysis artifacts…</p>";
+
+      $("analysisArtifacts").innerHTML = Object.entries(arts)
+        .filter(([k]) => !["analysis_panel", "mask_visualization", "vton_inpaint_mask", "final_mask"].includes(k))
+        .map(([k, path]) => imageFigure(path, k.replaceAll("_", " ")))
+        .join("");
+      $("analysisJson").textContent = JSON.stringify(analysis, null, 2);
+    }
+    function renderJob(job) {
+      state.lastJob = job;
+      $("raw").textContent = JSON.stringify(job, null, 2);
+      renderTimeline(job.stages, job.progress || "");
+      renderAnalysis(job);
+      const original = job.stages?.find((stage) => stage.stage === 1)?.output_image || state.personUrl;
+      if (job.result_path) {
+        $("resultCard").style.display = "block";
+        $("compare").innerHTML = imageFigure(original, "Original / stage-1 person") + imageFigure(job.result_path, "Final hybrid try-on");
+      }
+    }
+    async function checkHealth() {
+      $("checkBtn").disabled = true;
+      try {
+        const [health, ready, gpu] = await Promise.all([
+          jsonFetch("/api/v1/health"),
+          jsonFetch("/api/v1/health/ready"),
+          jsonFetch("/api/v1/health/gpu")
+        ]);
+        const gpuText = gpu.name || gpu.gpu_name || gpu.device_name || "GPU response received";
+        $("serverState").value = ready.ready ? `Ready — ${gpuText}` : `Loading — ${ready.reason}`;
+        showStatus(ready.ready ? "Server ready for hybrid jobs." : `Not ready: ${ready.reason}`, ready.ready ? "ok" : "");
+        log(`Health: ${health.status}; pipeline_ready=${health.pipeline_ready}`);
+        return ready.ready;
+      } catch (error) {
+        $("serverState").value = "Connection failed";
+        showStatus(`Health check failed: ${error.message}`, "error");
+        return false;
+      } finally {
+        $("checkBtn").disabled = false;
+      }
+    }
+    async function pollJob(jobId) {
+      const job = await jsonFetch(`/api/v1/tryon/status/${encodeURIComponent(jobId)}`);
+      renderJob(job);
+      const seconds = Math.round((Date.now() - state.started) / 1000);
+      if (job.status === "completed") {
+        showStatus(`Hybrid completed in ${Math.round(job.processing_time || seconds)}s — quality ${Number(job.quality_score || 0).toFixed(3)}`, "ok");
+        finishRun();
+        return;
+      }
+      if (job.status === "failed") {
+        showStatus(`Job failed: ${job.error || "Unknown error"}`, "error");
+        finishRun();
+        return;
+      }
+      showStatus(`${job.status}: ${job.progress || "Working"} — ${seconds}s`);
+      state.timer = setTimeout(() => pollJob(jobId).catch(failRun), 2000);
+    }
+    function finishRun() {
+      clearTimeout(state.timer);
+      state.timer = null;
+      $("runBtn").disabled = false;
+      $("runBtn").textContent = "Start hybrid try-on";
+    }
+    function failRun(error) {
+      showStatus(`Test failed: ${error.message}`, "error");
+      log(`Error: ${error.message}`);
+      finishRun();
+    }
+    async function runTryOn() {
+      const person = $("person").files[0];
+      const garment = $("garment").files[0];
+      if (!person || !garment) return failRun(new Error("Select both a person and garment image."));
+      $("runBtn").disabled = true;
+      $("runBtn").textContent = "Submitting…";
+      $("resultCard").style.display = "none";
+      $("analysisCard").style.display = "none";
+      renderTimeline([], "Stage 1");
+      try {
+        if (!(await checkHealth())) throw new Error("Pipeline is not ready yet.");
+        const form = new FormData();
+        form.append("person_image", person);
+        form.append("garment_image", garment);
+        form.append("category", $("category").value);
+        form.append("steps", $("steps").value);
+        form.append("guidance_scale", $("guidance").value);
+        form.append("seed", $("seed").value);
+        form.append("enable_upscale", $("upscale").value);
+        form.append("enable_face_restore", $("faceRestore").value);
+        form.append("output_format", "png");
+        form.append("garment_description", $("description").value.trim());
+        const queued = await jsonFetch("/api/v1/tryon/hybrid", { method: "POST", body: form });
+        state.started = Date.now();
+        $("runBtn").textContent = "Running hybrid…";
+        showStatus(`Queued hybrid job ${queued.job_id}`);
+        log(`Queued hybrid job ${queued.job_id}`);
+        await pollJob(queued.job_id);
+      } catch (error) {
+        failRun(error);
+      }
+    }
+
+    $("apiBase").value = location.protocol === "file:" ? "http://localhost:8000" : location.origin;
+    $("person").addEventListener("change", previewInputs);
+    $("garment").addEventListener("change", previewInputs);
+    $("checkBtn").addEventListener("click", checkHealth);
+    $("runBtn").addEventListener("click", runTryOn);
+    renderTimeline();
+  </script>
+</body>
+</html>

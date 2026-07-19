@@ -129,13 +129,27 @@ class SmartMaskGenerator:
         )
         garment_region_mask = cv2.bitwise_or(garment_region_mask, old_sleeve_clear)
         if garment_attrs["category"] not in self.lower_categories:
-            # Always let the target garment redraw the collar/neckline;
-            # restrict below the parsed face so identity remains untouched.
-            neck_edit = self._neck_protection_mask(image, parse_map, face_data, keypoints, (h, w))
+            # Full neck corridor is EDITABLE — never preserve the old neck.
+            # Restrict only the face core so identity remains untouched.
+            neck_edit = self._full_neck_editable_mask(
+                image, parse_map, face_data, keypoints, (h, w)
+            )
             face_core = (parse_map == 13).astype(np.uint8) * 255
+            if face_data and face_data.get("face_mask") is not None:
+                fm = face_data["face_mask"]
+                if fm.shape[:2] == (h, w):
+                    face_core = cv2.bitwise_or(
+                        face_core, ((fm > 0).astype(np.uint8) * 255)
+                    )
             neck_edit = cv2.bitwise_and(neck_edit, cv2.bitwise_not(face_core))
             garment_region_mask = cv2.bitwise_or(garment_region_mask, neck_edit)
-            protected_mask = cv2.bitwise_and(protected_mask, cv2.bitwise_not(neck_edit))
+            protected_mask = cv2.bitwise_and(
+                protected_mask, cv2.bitwise_not(neck_edit)
+            )
+            log(
+                f"  Neck: FULLY EDITABLE "
+                f"({np.sum(neck_edit > 0) / (h * w) * 100:.1f}% of frame)"
+            )
         garment_region_mask = cv2.bitwise_and(garment_region_mask, body_mask)
         # Dilate garment ~4–5px so editable engulfs SCHP's missed fabric ring (ghost fix).
         garment_region_mask = cv2.dilate(
@@ -556,7 +570,13 @@ class SmartMaskGenerator:
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         return cv2.morphologyEx(skin_mask, cv2.MORPH_OPEN, kernel)
 
-    def _neck_protection_mask(self, image, parse_map, face_data, keypoints, shape):
+    def _full_neck_editable_mask(self, image, parse_map, face_data, keypoints, shape):
+        """Complete chin→shoulder neck corridor — always EDITABLE, never preserved.
+
+        The previous version gated by skin evidence and used a narrow trapezoid
+        (~20% of shoulder span). That left the old collar/neck visible. This
+        version covers the full shoulder span and does NOT shrink by skin match.
+        """
         h, w = shape
         neck = np.zeros((h, w), dtype=np.uint8)
 
@@ -573,20 +593,21 @@ class SmartMaskGenerator:
         face_bottom = max(y2, 0)
         if face_bottom <= 0:
             face_bottom = int(min(ls[1], rs[1]) * 0.72)
+        # Start slightly above the chin so the collar root is covered.
+        face_bottom = max(0, face_bottom - max(4, h // 100))
 
         shoulder_y = int(max(ls[1], rs[1]))
+        # Extend a bit below the shoulders so high/crew collars are fully covered.
+        shoulder_y = min(h - 1, shoulder_y + max(8, h // 50))
         if shoulder_y <= face_bottom:
-            shoulder_y = face_bottom + max(6, h // 80)
+            shoulder_y = face_bottom + max(12, h // 40)
 
         shoulder_span = max(1.0, abs(float(rs[0]) - float(ls[0])))
-        face_width = float(max(0, x2 - x1))
         center_x = (float(ls[0]) + float(rs[0])) * 0.5
-        if face_width > 0:
-            center_x = (center_x + (x1 + x2) * 0.5) * 0.5
-            top_half_width = max(4.0, face_width * 0.28)
-        else:
-            top_half_width = max(4.0, shoulder_span * 0.12)
-        bottom_half_width = max(top_half_width * 1.15, shoulder_span * 0.20)
+        # Full shoulder width at the base; face-width at the top.
+        face_width = float(max(0, x2 - x1))
+        top_half_width = max(8.0, (face_width * 0.45) if face_width > 0 else shoulder_span * 0.22)
+        bottom_half_width = max(top_half_width * 1.4, shoulder_span * 0.52)
 
         poly = np.array([
             [int(max(0, center_x - top_half_width)), face_bottom],
@@ -596,23 +617,24 @@ class SmartMaskGenerator:
         ], dtype=np.int32)
         cv2.fillPoly(neck, [poly], 255)
 
-        skin_mask = self._adaptive_skin_mask(image, face_data)
-        face_mask = face_data.get("face_mask") if face_data else None
-        chin_support = np.zeros((h, w), dtype=np.uint8)
-        if face_mask is not None and face_mask.shape[:2] == (h, w):
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-            chin_support = cv2.dilate(face_mask, kernel, iterations=1)
-            chin_support = cv2.bitwise_and(chin_support, neck)
+        # Also include any upper-clothes / coat pixels in the collar band —
+        # SCHP often labels the old neckline as upper_clothes.
+        collar_band = np.zeros((h, w), dtype=np.uint8)
+        collar_band[face_bottom:shoulder_y, :] = 255
+        clothes = ((parse_map == 5) | (parse_map == 6) | (parse_map == 7)).astype(np.uint8) * 255
+        neck = cv2.bitwise_or(neck, cv2.bitwise_and(clothes, collar_band))
 
-        # SCHP-LIP has no dedicated neck label, and often assigns the exposed
-        # neck to upper-clothes.  Preserve the pose/face-defined neck corridor
-        # whenever semantic or calibrated skin evidence is unavailable.
-        parser_skin = ((parse_map == 13) | (parse_map == 14) | (parse_map == 15)).astype(np.uint8) * 255
-        evidence = cv2.bitwise_or(skin_mask, cv2.bitwise_or(parser_skin, chin_support))
-        if np.count_nonzero(cv2.bitwise_and(neck, evidence)) < max(12, int(np.count_nonzero(neck) * 0.08)):
-            evidence = neck
-        neck = cv2.bitwise_and(neck, evidence)
+        # Light dilate so the entire old collar fringe is editable.
+        neck = cv2.dilate(
+            neck, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)), 1
+        )
         return ((neck > 0).astype(np.uint8) * 255)
+
+    def _neck_protection_mask(self, image, parse_map, face_data, keypoints, shape):
+        """Deprecated alias — neck is never protected; returns full editable neck."""
+        return self._full_neck_editable_mask(
+            image, parse_map, face_data, keypoints, shape
+        )
 
     def _refine_editable_mask(self, mask):
         """Remove isolated mask noise without expanding the parsed boundary."""

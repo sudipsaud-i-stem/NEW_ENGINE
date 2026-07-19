@@ -79,7 +79,8 @@ SCHP_LABELS = {
     18: 'left_shoe', 19: 'right_shoe'
 }
 
-PROTECTED_LABELS = ['face', 'hair', 'neck', 'left_arm', 'right_arm', 'left_hand', 'right_hand']
+# Neck is intentionally omitted — the target garment always owns the neckline.
+PROTECTED_LABELS = ['face', 'hair', 'left_arm', 'right_arm', 'left_hand', 'right_hand']
 GARMENT_CATEGORIES = ['shirt', 'tshirt', 'top', 'dress', 'jacket', 'coat', 'sweater', 'hoodie', 'blouse', 'pants', 'trousers', 'jeans', 'shorts', 'skirt', 'jumpsuit']
 SLEEVE_TYPES = ['sleeveless', 'short', 'half', 'three_quarter', 'full', 'long']
 NECK_TYPES = ['round', 'v_neck', 'collar', 'turtle', 'scoop', 'boat', 'halter']

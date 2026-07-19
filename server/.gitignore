@@ -1,0 +1,90 @@
+# Virtual Environment
+venv/
+env/
+ENV/
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Environment / secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+credentials.json
+
+# Model weights & caches (do not push)
+/models/*
+!/models/README.md
+!/models/.gitkeep
+**/.cache/
+**/huggingface/
+**/torch/hub/
+
+# Vendor checkpoint weights (download separately)
+app/third_party/idm_vton/ckpt/
+**/*.pth
+**/*.pt
+**/*.ckpt
+**/*.safetensors
+**/*.bin
+**/*.onnx
+**/*.pkl
+**/*.h5
+**/*.pb
+**/*.tflite
+**/*.engine
+**/*.trt
+
+# Outputs, temp, logs
+outputs/
+temp/
+logs/
+*.log
+temp_*.png
+*_mirror.png
+
+# Keep empty dir markers if present
+!outputs/.gitkeep
+!temp/.gitkeep
+!logs/.gitkeep
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Testing / misc
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+*.bak
+*.tmp
+.ipynb_checkpoints/

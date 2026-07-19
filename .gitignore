@@ -2,26 +2,43 @@
 __pycache__/
 *.py[cod]
 .venv/
+venv/
 vton_local_test/.venv/
 vton_local_test/OOTDiffusion/
 
 # Generated inference data and results
 cache/
 output/
-models/
+/models/
+server/models/*
+!server/models/README.md
+!server/models/.gitkeep
+server/outputs/*
+!server/outputs/.gitkeep
+server/temp/*
+!server/temp/.gitkeep
+server/.env
 
-# Local test/source images; do not publish personal or licensed assets by default
+# Local test/source images (put your own under inputs/)
 inputs/
 
 # Local dependency checkout and vendored parser weights (multi-GB)
 .deps/
 humanparsing/
 
+# Preprocess checkpoints vendored under third_party (download via setup script)
+server/app/third_party/idm_vton/ckpt/**/*.pth
+server/app/third_party/idm_vton/ckpt/**/*.onnx
+server/app/third_party/idm_vton/ckpt/**/*.pkl
+server/app/third_party/**/.DS_Store
+*.pth
+*.onnx
+*.pkl
+!server/app/**/*.py
+
 # Editor and OS files
 .vscode/
 .zed/
 .DS_Store
 Thumbs.db
-
-# Windows null-device artifact
 nul
