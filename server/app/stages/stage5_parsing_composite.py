@@ -157,10 +157,10 @@ class ParsingCompositor:
             return blended
 
         # Old upper-clothes labels that sit just outside the painted mask.
+        # LIP has no separate "coat" class — coats map to upper_clothes.
         old_labels = (
             (parse == LIP_LABEL["upper_clothes"])
             | (parse == LIP_LABEL["dress"])
-            | (parse == LIP_LABEL["coat"])
             | (parse == LIP_LABEL["scarf"])
         ).astype(np.uint8) * 255
         if int(old_labels.max()) == 0:
