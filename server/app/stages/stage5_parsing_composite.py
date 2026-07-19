@@ -1,13 +1,20 @@
 """
-Stage 5: Union-Mask Original-Base Blend
-=======================================
-Preserves original body structure, face, hair, hands, arms, and background.
+Stage 5: Inpaint-authoritative original-base blend
+==================================================
+IDM already painted the editable mask. Stage 5 must NOT:
 
-Paste zone = (old garment ∪ new garment) − identity (face/hair/hands/neck).
-This erases ghost sleeves when the new design is shorter than the old one,
-while keeping IDM's exact garment design/shape/colors.
+  • restore / re-paste the old garment
+  • preserve the old neck
+  • erase or rewrite pixels inside the painted region
+
+It only:
+  • keep IDM inside the painted (inpaint) mask
+  • restore original face / hair / hands (identity)
+  • keep original everywhere outside the painted mask
+  • soft-edge the painted boundary to body shape
 
 final = original * (1 - α) + idm * α
+where α ≈ inpaint_mask − identity  (never old_garment)
 """
 
 from __future__ import annotations
@@ -31,7 +38,7 @@ def _normalize_category(category: str) -> str:
 
 
 class ParsingCompositor:
-    """Union-mask compositor: original base + IDM garment in union − identity."""
+    """Blend IDM into the original using the inpaint mask only."""
 
     def composite(
         self,
@@ -44,7 +51,7 @@ class ParsingCompositor:
         garment_expand_px: int = 0,
         keypoints: Optional[dict] = None,
         inpaint_mask: Optional[Image.Image] = None,
-        high_neck: bool = False,
+        high_neck: bool = False,  # kept for API compat; neck is never protected
     ) -> Image.Image:
         if original.size != tryon_result.size:
             original = original.resize(tryon_result.size, Image.LANCZOS)
@@ -53,15 +60,13 @@ class ParsingCompositor:
         orig = np.array(original.convert("RGB"), dtype=np.float32)
         tryon = np.array(tryon_result.convert("RGB"), dtype=np.float32)
         parse = self._parse_labels(model_parse, (w, h))
-        cat = _normalize_category(category)
 
         kp_native = self._extract_pose_keypoints(original)
         if kp_native is not None:
             keypoints = kp_native
 
-        alpha = self._union_blend_alpha(
+        alpha = self._painted_blend_alpha(
             parse=parse,
-            cat=cat,
             orig=orig,
             tryon=tryon,
             size=(w, h),
@@ -69,19 +74,20 @@ class ParsingCompositor:
             keypoints=keypoints,
             inpaint_mask=inpaint_mask,
             edge_feather_px=edge_feather_px,
-            high_neck=high_neck,
         )
 
         blended = np.clip(orig * (1.0 - alpha) + tryon * alpha, 0, 255).astype(
             np.uint8
         )
-        blended = self._erase_ghost_residue(blended, orig.astype(np.uint8), parse)
+        # Outside-only cleanup of old-garment fringes (never touches painted α).
+        blended = self._erase_unpainted_old_garment_fringe(
+            blended, orig.astype(np.uint8), parse, alpha[..., 0]
+        )
         return Image.fromarray(blended)
 
-    def _union_blend_alpha(
+    def _painted_blend_alpha(
         self,
         parse: np.ndarray,
-        cat: str,
         orig: np.ndarray,
         tryon: np.ndarray,
         size: Tuple[int, int],
@@ -89,226 +95,99 @@ class ParsingCompositor:
         keypoints: Optional[dict],
         inpaint_mask: Optional[Image.Image],
         edge_feather_px: int,
-        high_neck: bool = False,
     ) -> np.ndarray:
-        """
-        Step A: union_mask = old_garment ∪ new_garment
-        Step B: final = union − (face+hair+hands+neck); soft outer edge
-        Step C: returns α for original*(1-α) + idm*α
-        """
+        """α from the Stage-3/4 inpaint mask only — old garment never enters."""
         w, h = size
 
-        # ── Step A: old garment from semantic parse ──
-        old_garment = self._old_garment_mask(parse, cat)
-
-        # ── Step A: new garment from IDM (diff + inpaint proxy + optional dilate) ──
-        new_garment = self._new_garment_mask(
-            parse, cat, orig, tryon, size, inpaint_mask, old_garment
-        )
-
-        # Only paste old garment pixels where IDM was actually allowed to
-        # replace them. Unconditionally unioning all old cloth restores old
-        # sleeves outside a short/half-sleeve inpaint mask.
-        old_inpaint = np.zeros_like(old_garment)
+        painted = np.zeros((h, w), dtype=np.uint8)
         if inpaint_mask is not None:
             inp = np.array(inpaint_mask.convert("L").resize((w, h), Image.NEAREST))
-            old_inpaint = cv2.bitwise_and(
-                old_garment, (inp > 64).astype(np.uint8) * 255
-            )
-        union = np.maximum(new_garment, old_inpaint)
+            painted = (inp > 64).astype(np.uint8) * 255
+        else:
+            # Fallback: pixels that actually changed — still no old-garment union.
+            diff = np.mean(np.abs(tryon - orig), axis=2)
+            painted = ((diff > 18.0).astype(np.uint8) * 255)
+            person = (parse != LIP_LABEL["background"]).astype(np.uint8) * 255
+            painted = cv2.bitwise_and(painted, person)
 
-        # Clamp to person (+ small fringe) so bg/halls never get IDM pasted
-        person = (parse != LIP_LABEL["background"]).astype(np.uint8) * 255
-        person = cv2.morphologyEx(
-            person, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), 2
+        # Tiny close to bridge 1px holes; do NOT grow into old clothes outside mask.
+        painted = cv2.morphologyEx(
+            painted,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            iterations=1,
         )
-        near_person = cv2.dilate(
-            person, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), 1
-        )
-        union = cv2.bitwise_and(union, near_person)
 
-        # ── Step B: protect identity — face, hair, hands ONLY.
-        # Neck is NEVER preserved: the target garment defines the neckline.
+        # Identity restore: face / hair / hands ONLY. Neck is never restored —
+        # the painted garment owns the neckline.
         identity = self._identity_protect_mask(
             parse, hair_alpha, keypoints, size, orig, protect_neck=False
         )
-        union[identity > 0] = 0
+        painted[identity > 0] = 0
 
-        # Soft feather ONLY on outer edges (radius ~5–8)
-        sigma = max(1.6, float(edge_feather_px) * 0.9)
-        soft = cv2.GaussianBlur(union.astype(np.float32) / 255.0, (0, 0), sigmaX=sigma)
-        # Keep interior strong so old garment is fully replaced (no ghost sleeves)
-        soft = np.where(soft > 0.12, np.maximum(soft, 0.88), soft)
-        soft = soft * (near_person.astype(np.float32) / 255.0)
+        # Soft edge on the painted boundary only; keep interior fully IDM.
+        sigma = max(1.2, float(edge_feather_px) * 0.7)
+        soft = cv2.GaussianBlur(painted.astype(np.float32) / 255.0, (0, 0), sigmaX=sigma)
+        soft = np.where(soft > 0.15, np.maximum(soft, 0.95), soft)
+        soft[identity > 0] = 0.0
         soft = np.clip(soft, 0.0, 1.0)
 
         if soft.max() < 1e-3:
-            # Fallback: old garment only (still identity-safe)
-            soft = (old_garment > 0).astype(np.float32)
+            # Last resort: use painted binary without old garment.
+            soft = (painted > 0).astype(np.float32)
             soft[identity > 0] = 0.0
-            soft = cv2.GaussianBlur(soft, (0, 0), sigmaX=sigma)
-            soft = np.clip(soft, 0.0, 1.0)
 
-        # Stash masks for the ghost eraser that runs after blending.
-        self._last_union = union
+        self._last_painted = painted
         self._last_identity = identity
-        self._last_old_garment = old_garment
-
         return soft[..., np.newaxis]
 
-    def _erase_ghost_residue(
-        self, blended: np.ndarray, orig: np.ndarray, parse: np.ndarray
+    def _erase_unpainted_old_garment_fringe(
+        self,
+        blended: np.ndarray,
+        orig: np.ndarray,
+        parse: np.ndarray,
+        alpha: np.ndarray,
     ) -> np.ndarray:
-        """Vision eraser for old-garment fringes that survived masking.
+        """Remove old-cloth rings OUTSIDE the painted region only.
 
-        Pixels whose color matches the ORIGINAL garment but sit just outside
-        the pasted union (collar rings, shoulder halos, sleeve shadows) are
-        ghost residue: the parse missed them, so IDM never repainted them.
-        They are OpenCV-inpainted from surrounding content instead of keeping
-        the old cloth.
+        Never inpaint / alter pixels where α is high (IDM already painted).
         """
-        union = getattr(self, "_last_union", None)
-        identity = getattr(self, "_last_identity", None)
-        old_garment = getattr(self, "_last_old_garment", None)
-        if union is None or old_garment is None or int(old_garment.max()) == 0:
+        painted = getattr(self, "_last_painted", None)
+        if painted is None:
             return blended
 
-        h, w = old_garment.shape[:2]
-        lab = cv2.cvtColor(orig, cv2.COLOR_RGB2LAB).astype(np.float32)
-
-        core = cv2.erode(
-            old_garment, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)), 1
-        )
-        if int(np.count_nonzero(core)) < 400:
-            core = old_garment
-        samples = lab[core > 0].reshape(-1, 3)
-        if len(samples) < 400:
+        # Old upper-clothes labels that sit just outside the painted mask.
+        old_labels = (
+            (parse == LIP_LABEL["upper_clothes"])
+            | (parse == LIP_LABEL["dress"])
+            | (parse == LIP_LABEL["coat"])
+            | (parse == LIP_LABEL["scarf"])
+        ).astype(np.uint8) * 255
+        if int(old_labels.max()) == 0:
             return blended
-        if len(samples) > 20000:
-            samples = samples[:: max(1, len(samples) // 20000)]
 
-        # Up to 3 dominant garment colors (handles layered/two-tone garments).
-        k = 3 if len(samples) >= 3000 else 1
-        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 12, 1.0)
-        _, _, centers = cv2.kmeans(
-            samples.astype(np.float32), k, None, criteria, 2,
-            cv2.KMEANS_PP_CENTERS,
-        )
-
-        dist = np.full((h, w), np.inf, dtype=np.float32)
-        for c in centers:
-            d = np.sqrt(np.sum((lab - c[None, None, :]) ** 2, axis=2))
-            dist = np.minimum(dist, d)
-        color_match = (dist < 22.0).astype(np.uint8) * 255
-
-        # Only near the garment area, never inside pasted region or identity.
+        outside = (painted == 0).astype(np.uint8) * 255
+        # Near the painted edge only (fringe), not the whole outfit.
         ring = cv2.dilate(
-            np.maximum(union, old_garment),
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)),
-            1,
+            painted, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)), 1
         )
-        residual = cv2.bitwise_and(color_match, ring)
-        residual = cv2.bitwise_and(residual, cv2.bitwise_not(union))
-        if identity is not None:
-            residual = cv2.bitwise_and(residual, cv2.bitwise_not(identity))
-
-        # Drop specks; keep only meaningful fringes.
-        residual = cv2.morphologyEx(
-            residual, cv2.MORPH_OPEN,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), 1,
-        )
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(residual, 8)
-        cleaned = np.zeros_like(residual)
-        for i in range(1, n):
-            if int(stats[i, cv2.CC_STAT_AREA]) >= 40:
-                cleaned[labels == i] = 255
-        residual = cleaned
+        residual = cv2.bitwise_and(old_labels, outside)
+        residual = cv2.bitwise_and(residual, ring)
+        # Never touch strong IDM pixels.
+        residual[alpha > 0.35] = 0
 
         residual_px = int(np.count_nonzero(residual))
-        union_px = max(1, int(np.count_nonzero(union)))
-        # Safety valve: a huge "residual" means the color model latched onto
-        # background/skin — erasing would destroy the image.
-        if residual_px == 0 or residual_px > int(0.25 * union_px):
+        if residual_px < 40 or residual_px > int(0.15 * max(1, np.count_nonzero(painted))):
             return blended
 
         residual = cv2.dilate(
-            residual, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), 1
+            residual, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), 1
         )
-        print(f"   🧽 ghost eraser: inpainting {residual_px}px of old-garment residue", flush=True)
-        return cv2.inpaint(blended, residual, 5, cv2.INPAINT_TELEA)
-
-    def _old_garment_mask(self, parse: np.ndarray, cat: str) -> np.ndarray:
-        mask = np.zeros(parse.shape, dtype=np.uint8)
-        for lid in self._garment_labels(cat):
-            mask = np.maximum(mask, (parse == lid).astype(np.uint8) * 255)
-        # Slight dilate so hem/sleeve fringe of old clothes is fully covered
-        mask = cv2.dilate(
-            mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), 1
+        print(
+            f"   🧽 stage5 fringe erase: {residual_px}px old-garment outside paint",
+            flush=True,
         )
-        return mask
-
-    def _new_garment_mask(
-        self,
-        parse: np.ndarray,
-        cat: str,
-        orig: np.ndarray,
-        tryon: np.ndarray,
-        size: Tuple[int, int],
-        inpaint_mask: Optional[Image.Image],
-        old_garment: np.ndarray,
-    ) -> np.ndarray:
-        """
-        New garment region from Stage-4 IDM:
-        - pixels that changed vs original near the try-on zone
-        - union Stage-3 inpaint proxy (where IDM was allowed to paint)
-        """
-        w, h = size
-        diff = np.mean(np.abs(tryon - orig), axis=2)
-        changed = ((diff > 18.0).astype(np.uint8) * 255)
-
-        # Search neighborhood around old clothes + inpaint
-        search = old_garment.copy()
-        if inpaint_mask is not None:
-            inp = np.array(inpaint_mask.convert("L").resize((w, h), Image.NEAREST))
-            search = np.maximum(search, (inp > 64).astype(np.uint8) * 255)
-
-        search = cv2.dilate(
-            search, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41)), 1
-        )
-        person = (parse != LIP_LABEL["background"]).astype(np.uint8) * 255
-        search = np.maximum(search, person)
-
-        new_from_diff = cv2.bitwise_and(changed, search)
-
-        # Inpaint proxy = where IDM was asked to regenerate (covers shorter sleeves)
-        new_from_inpaint = np.zeros((h, w), dtype=np.uint8)
-        if inpaint_mask is not None:
-            inp = np.array(inpaint_mask.convert("L").resize((w, h), Image.NEAREST))
-            new_from_inpaint = (inp > 64).astype(np.uint8) * 255
-
-        new_g = np.maximum(new_from_diff, new_from_inpaint)
-        new_g = cv2.morphologyEx(
-            new_g,
-            cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
-            iterations=2,
-        )
-        # Include parse arms for upper try-on when IDM painted sleeves there
-        if cat in ("upper_body", "dresses"):
-            arms = (
-                (parse == LIP_LABEL["left_arm"]) | (parse == LIP_LABEL["right_arm"])
-            ).astype(np.uint8) * 255
-            arm_changed = cv2.bitwise_and(arms, changed)
-            if inpaint_mask is not None:
-                inp = np.array(
-                    inpaint_mask.convert("L").resize((w, h), Image.NEAREST)
-                )
-                arm_changed = cv2.bitwise_and(
-                    arm_changed, (inp > 64).astype(np.uint8) * 255
-                )
-            new_g = np.maximum(new_g, arm_changed)
-
-        return new_g
+        return cv2.inpaint(blended, residual, 3, cv2.INPAINT_TELEA)
 
     def _identity_protect_mask(
         self,
@@ -317,34 +196,33 @@ class ParsingCompositor:
         keypoints: Optional[dict],
         size: Tuple[int, int],
         orig: np.ndarray,
-        protect_neck: bool = True,
+        protect_neck: bool = False,
     ) -> np.ndarray:
-        """Keep identity regions; allow high-neck garments to replace the neck."""
+        """Face / hair / hands only. Neck is never protected."""
         w, h = size
         ex = np.zeros((h, w), dtype=np.uint8)
-        protected_labels = [
+        for lid in (
             LIP_LABEL["hat"],
             LIP_LABEL["hair"],
             LIP_LABEL["sunglasses"],
             LIP_LABEL["head"],
             LIP_LABEL["bag"],
-        ]
-        if protect_neck:
-            protected_labels.append(LIP_LABEL["neck"])
-        for lid in protected_labels:
+        ):
             ex = np.maximum(ex, (parse == lid).astype(np.uint8) * 255)
+        # Explicitly ignore neck even if a caller passes protect_neck=True.
+        _ = protect_neck
 
         if hair_alpha is not None:
             ha = np.array(hair_alpha.convert("L").resize((w, h), Image.BILINEAR))
             ex = np.maximum(ex, (ha > 40).astype(np.uint8) * 255)
 
-        # Hands / wrist tips (pose disks + skin near wrists)
         hands = self._hands_mask(parse, keypoints, size, orig)
         ex = np.maximum(ex, hands)
 
+        # Small dilate — large disks were eating into painted collar/neck.
         if ex.max() > 0:
             ex = cv2.dilate(
-                ex, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)), 1
+                ex, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), 1
             )
         return ex
 
@@ -360,7 +238,7 @@ class ParsingCompositor:
         if keypoints is not None:
             kp = self._kp_xy(keypoints, size)
             if kp is not None:
-                r = max(14, int(0.032 * w))
+                r = max(12, int(0.028 * w))
                 for wi in (4, 7):
                     if wi < len(kp) and kp[wi, 0] > 1 and kp[wi, 1] > 1:
                         cx, cy = int(round(kp[wi, 0])), int(round(kp[wi, 1]))
@@ -378,28 +256,6 @@ class ParsingCompositor:
         skin = self._skin_likelihood(orig)
         hands = cv2.bitwise_and(hands, (skin > 0.35).astype(np.uint8) * 255)
         return hands
-
-    @staticmethod
-    def _garment_labels(cat: str) -> set:
-        if cat == "lower_body":
-            return {
-                LIP_LABEL["skirt"],
-                LIP_LABEL["pants"],
-                LIP_LABEL["belt"],
-            }
-        if cat == "dresses":
-            return {
-                LIP_LABEL["upper_clothes"],
-                LIP_LABEL["dress"],
-                LIP_LABEL["skirt"],
-                LIP_LABEL["pants"],
-                LIP_LABEL["scarf"],
-            }
-        return {
-            LIP_LABEL["upper_clothes"],
-            LIP_LABEL["dress"],
-            LIP_LABEL["scarf"],
-        }
 
     @staticmethod
     def _skin_likelihood(rgb: np.ndarray) -> np.ndarray:
@@ -483,10 +339,9 @@ class ParsingCompositor:
         keypoints: Optional[dict] = None,
         inpaint_mask: Optional[Image.Image] = None,
     ) -> Image.Image:
-        """green = original kept, red = union paste zone, dark outline = full body."""
+        """green = original kept, red = painted zone, dark outline = body."""
         w, h = size
         parse = self._parse_labels(model_parse, (w, h))
-        cat = _normalize_category(category)
         if original is None:
             original = Image.new("RGB", (w, h), (128, 128, 128))
         if tryon_result is None:
@@ -499,17 +354,8 @@ class ParsingCompositor:
         tryon = np.array(tryon_result.convert("RGB"), dtype=np.float32)
         kp = self._extract_pose_keypoints(original) or keypoints
 
-        alpha = self._union_blend_alpha(
-            parse,
-            cat,
-            orig,
-            tryon,
-            (w, h),
-            None,
-            kp,
-            inpaint_mask,
-            edge_feather_px=6,
-            high_neck=False,
+        alpha = self._painted_blend_alpha(
+            parse, orig, tryon, (w, h), None, kp, inpaint_mask, edge_feather_px=6
         )
         zone = alpha[..., 0] if alpha.ndim == 3 else alpha
 

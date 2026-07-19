@@ -33,42 +33,55 @@ Person + Garment
        │
        ▼
  Stage 4  IDM-VTON (inpaints editable region only)
- Stage 5  Composite + ghost eraser + tight-hand paste-back
+ Stage 5  Keep IDM paint; restore only face/hair/hands + unpainted
+ Stage 5.1 Resize to original person resolution
        │
        ▼
      Final try-on image
 ```
 
-**Neck:** never preserved. The target garment always owns the full
-chin→shoulder neckline. Face / hair / hands stay protected.
+**Neck:** never preserved. Editable mask always includes the neck corridor
+shaped by the *product* neck type (round / V / high / collar). Category
+words like “puffer” do **not** force a high collar.
 
-## Quick start (clone → run)
+**Stage 5:** old garment is never re-pasted. α = inpaint mask − identity.
+
+## Run from another studio (Lightning / fresh machine)
 
 ```bash
-git clone https://github.com/sudipsaud-i-stem/NEW_ENGINE.git
+# Clone the feature branch that has the full monorepo
+git clone -b feature/vton-quality-fixes \
+  https://github.com/sudipsaud-i-stem/NEW_ENGINE.git
 cd NEW_ENGINE
 
-# 1) Python env
+# GPU machine with CUDA + Python 3.10/3.11 recommended (≥16 GB VRAM)
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -U pip
-
-# 2) Server deps (includes torch / IDM stack)
 pip install -r server/requirements.txt
-# Preprocess extras (Florence-2 / BiRefNet range — optional if already covered)
 pip install -r requirements.txt
 
-# 3) Weights (~27 GB IDM-VTON)
+# Download IDM-VTON (~27 GB) + optional preprocess ckpts
 bash scripts/setup_models.sh
-# or manually:
-#   cd server && huggingface-cli download yisol/IDM-VTON --local-dir models/idm-vton
+# If huggingface-cli asks to login:  huggingface-cli login
 
-# 4) Config
 cp server/.env.example server/.env
+# Edit server/.env if needed (MODELS_DIR=./models is correct)
 
-# 5) Run
 cd server
 uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+Then open `http://<studio-host>:8000/test1`, upload person + garment, run
+**Hybrid**. Put sample images under `../inputs/` if you want CLI tests.
+
+### Quick start (same studio / already cloned)
+
+```bash
+git fetch origin && git checkout feature/vton-quality-fixes
+cd NEW_ENGINE   # or your clone path
+source .venv/bin/activate   # create venv first if missing
+cd server && uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 Open:

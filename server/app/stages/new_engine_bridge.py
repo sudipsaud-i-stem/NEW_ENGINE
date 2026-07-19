@@ -214,11 +214,10 @@ def collect_new_engine_outputs(
     sleeve = (attrs.get("sleeve") or "unknown").lower()
     if sleeve in {"", "unknown", "none"} and cat in {"jacket", "coat", "hoodie", "sweater"}:
         sleeve = "full"
-    neck = attrs.get("neck")
-    if cat in {"jacket", "coat", "hoodie", "sweater"} and neck in {
-        None, "", "unknown", "round", "collar"
-    }:
-        neck = "high"
+    # Trust NEW_ENGINE garment neck — do NOT force jackets → high collar.
+    neck = (attrs.get("neck") or "unknown").lower()
+    if neck in {"", "unknown", "none"}:
+        neck = "round"
     length = (attrs.get("length") or "unknown").lower()
     if cat in {"jacket", "coat", "hoodie"} and length in {
         "", "unknown", "none", "crop", "waist"

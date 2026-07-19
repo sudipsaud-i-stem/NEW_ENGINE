@@ -686,32 +686,54 @@ class GarmentAttributeExtractor:
         shape_attrs: Dict[str, Any],
         caption: str = "",
     ) -> Dict[str, Any]:
-        """Prefer the product garment's actual collar shape over a weak caption.
+        """Follow the PRODUCT garment neck — never invent a collar.
 
-        Florence often calls a stand-up puffer collar "round". Geometry +
-        outerwear priors correct that so Stage 3 / IDM follow the garment neck.
+        Priority:
+          1) Explicit neck words in caption (stand-up / v-neck / crew …)
+          2) Geometry from the garment mask silhouette
+          3) Florence neck if already set
+          4) Default round (NOT high) when still unknown
+
+        Category alone (jacket/puffer) must NOT force a high collar — that
+        was overwriting true round-neck products.
         """
-        cat = (attributes.get("category") or "").lower()
         neck = (attributes.get("neck") or "unknown").lower()
         geo_neck = (shape_attrs.get("neck") or "unknown").lower()
-        text = f"{caption} {cat}".lower()
-        high_cues = (
-            "stand-up", "standup", "stand up", "mock", "funnel", "turtle",
-            "high neck", "puffer", "quilted", "bomber", "parka", "hoodie",
-        )
-        open_cues = ("v-neck", "v neck", "scoop", "boat neck", "deep neck")
+        text = f"{caption}".lower()
 
-        if any(c in text for c in high_cues) or geo_neck in {"high", "turtle", "collar"}:
-            if neck in {"", "unknown", "none", "round"} and not any(c in text for c in open_cues):
-                attributes["neck"] = "high" if geo_neck != "collar" else geo_neck
-                attributes["neck_source"] = "geometry_or_caption_prior"
-        elif cat in {"jacket", "coat", "hoodie"} and neck in {"", "unknown", "none", "round"}:
-            # Outerwear default: garment defines a closed/high collar, not a tee neck.
+        explicit_high = (
+            "stand-up collar", "standup collar", "stand up collar",
+            "standing collar", "mock neck", "mock-neck", "funnel neck",
+            "turtleneck", "turtle neck", "high neck", "high-neck",
+        )
+        explicit_open = (
+            "crew neck", "crewneck", "round neck", "v-neck", "v neck",
+            "scoop neck", "boat neck", "deep neck",
+        )
+
+        if any(c in text for c in explicit_high):
             attributes["neck"] = "high"
-            attributes["neck_source"] = "outerwear_prior"
-        elif neck in {"", "unknown", "none"} and geo_neck not in {"", "unknown"}:
+            attributes["neck_source"] = "caption_explicit"
+        elif any(c in text for c in explicit_open):
+            if "v-neck" in text or "v neck" in text:
+                attributes["neck"] = "v_neck"
+            elif "scoop" in text:
+                attributes["neck"] = "scoop"
+            elif "boat" in text:
+                attributes["neck"] = "boat"
+            else:
+                attributes["neck"] = "round"
+            attributes["neck_source"] = "caption_explicit"
+        elif neck in {"round", "v_neck", "scoop", "boat"}:
+            # Trust Florence/open detection — do not let geometry invent a collar.
+            attributes["neck_source"] = attributes.get("neck_source") or "florence"
+        elif geo_neck not in {"", "unknown", "none"}:
             attributes["neck"] = geo_neck
-            attributes["neck_source"] = "shape_fallback"
+            attributes["neck_source"] = "geometry"
+        elif neck in {"", "unknown", "none"}:
+            attributes["neck"] = "round"
+            attributes["neck_source"] = "default_round"
+        # else: keep Florence neck as-is
         return attributes
 
     def _apply_category_sleeve_priors(self, attributes: Dict[str, Any], caption: str = "") -> Dict[str, Any]:
@@ -828,15 +850,13 @@ class GarmentAttributeExtractor:
             "high-neck": "high",
             "turtleneck": "turtle",
             "turtle neck": "turtle",
-            "puffer": "high",
-            "quilted": "high",
-            "bomber": "high",
-            "varsity": "high",
-            "hoodie": "high",
-            "parka": "high",
+            # Do NOT map category words (puffer/bomber/hoodie) → high neck.
+            # That forced collars onto round-neck products.
             "crew neck": "round",
             "round neck": "round",
             "crewneck": "round",
+            "ringer collar": "round",
+            "ringer neck": "round",
             "v-neck": "v_neck",
             "v neck": "v_neck",
             "collared": "collar",

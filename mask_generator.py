@@ -40,8 +40,10 @@ class SmartMaskGenerator:
             sleeve = "full" if category in self.outerwear else "short"
         if sleeve == "long":
             sleeve = "full"
-        if category in self.outerwear and neck in {"", "unknown", "none", "round", "collar"}:
-            neck = "high"
+        # NEVER override a detected garment neck (round/v_neck/…) with "high".
+        # Only fill unknown necks for outerwear when the product gave no signal.
+        if category in self.outerwear and neck in {"", "unknown", "none"}:
+            neck = "round"  # safe open default; geometry/Florence should override
         # Jackets/coats on a short tee look "tiny" unless the editable hem
         # reaches hip — force a realistic length prior for outerwear.
         if category in self.outerwear and length in {"", "unknown", "none", "crop", "waist"}:
