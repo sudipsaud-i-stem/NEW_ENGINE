@@ -35,15 +35,21 @@ class SmartMaskGenerator:
         category = (attrs.get("category") or "unknown").lower().strip()
         sleeve = (attrs.get("sleeve") or "unknown").lower().strip()
         neck = (attrs.get("neck") or "unknown").lower().strip()
+        length = (attrs.get("length") or "unknown").lower().strip()
         if sleeve in {"", "unknown", "none"}:
             sleeve = "full" if category in self.outerwear else "short"
         if sleeve == "long":
             sleeve = "full"
         if category in self.outerwear and neck in {"", "unknown", "none", "round", "collar"}:
             neck = "high"
+        # Jackets/coats on a short tee look "tiny" unless the editable hem
+        # reaches hip — force a realistic length prior for outerwear.
+        if category in self.outerwear and length in {"", "unknown", "none", "crop", "waist"}:
+            length = "hip"
         attrs["category"] = category
         attrs["sleeve"] = sleeve
         attrs["neck"] = neck
+        attrs["length"] = length
         return attrs
 
     def _is_high_neck(self, attrs):
@@ -82,11 +88,12 @@ class SmartMaskGenerator:
             forbidden = cv2.bitwise_or(
                 forbidden, ((parse_map == label).astype(np.uint8) * 255)
             )
-        # Leave a 3px tolerance at the waist/hem boundary so the new garment
-        # edge can still blend over the seam.
+        # Leave a waist/hem fringe so the new garment can cover the seam.
+        # Outerwear sits over the waistband — erode pants more aggressively.
         if np.count_nonzero(forbidden) > 0:
+            k = 21 if category in self.outerwear else 7
             forbidden = cv2.erode(
-                forbidden, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), 1
+                forbidden, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)), 1
             )
         return forbidden
 
@@ -106,7 +113,8 @@ class SmartMaskGenerator:
         high_neck = self._is_high_neck(garment_attrs)
         log(
             f"  Rules → category={garment_attrs['category']} sleeve={garment_attrs['sleeve']} "
-            f"neck={garment_attrs['neck']} arm_cutoff={cutoff:.2f} high_neck={high_neck}"
+            f"neck={garment_attrs['neck']} length={garment_attrs.get('length')} "
+            f"arm_cutoff={cutoff:.2f} high_neck={high_neck}"
         )
 
         # Person silhouette guardrail: keep masks strictly on the parsed person region
@@ -129,10 +137,10 @@ class SmartMaskGenerator:
         )
         garment_region_mask = cv2.bitwise_or(garment_region_mask, old_sleeve_clear)
         if garment_attrs["category"] not in self.lower_categories:
-            # Full neck corridor is EDITABLE — never preserve the old neck.
-            # Restrict only the face core so identity remains untouched.
-            neck_edit = self._full_neck_editable_mask(
-                image, parse_map, face_data, keypoints, (h, w)
+            # Neck corridor shaped like the TARGET garment neckline — never
+            # preserve the person's old tee collar.
+            neck_edit = self._garment_shaped_neck_mask(
+                image, parse_map, face_data, keypoints, garment_attrs, (h, w)
             )
             face_core = (parse_map == 13).astype(np.uint8) * 255
             if face_data and face_data.get("face_mask") is not None:
@@ -147,7 +155,8 @@ class SmartMaskGenerator:
                 protected_mask, cv2.bitwise_not(neck_edit)
             )
             log(
-                f"  Neck: FULLY EDITABLE "
+                f"  Neck: garment-shaped EDITABLE "
+                f"type={garment_attrs['neck']} "
                 f"({np.sum(neck_edit > 0) / (h * w) * 100:.1f}% of frame)"
             )
         garment_region_mask = cv2.bitwise_and(garment_region_mask, body_mask)
@@ -377,9 +386,13 @@ class SmartMaskGenerator:
         garment_region = np.zeros((h, w), dtype=np.uint8)
 
         if category in ["shirt", "tshirt", "top", "blouse", "sweater", "hoodie"]:
-            garment_region = self._upper_body_mask(parse_map, sleeve, keypoints, shape)
+            garment_region = self._upper_body_mask(
+                parse_map, sleeve, keypoints, shape, garment_attrs
+            )
         elif category in ["jacket", "coat"]:
-            garment_region = self._outerwear_mask(parse_map, sleeve, keypoints, shape)
+            garment_region = self._outerwear_mask(
+                parse_map, sleeve, keypoints, shape, garment_attrs
+            )
         elif category == "dress":
             garment_region = self._dress_mask(parse_map, sleeve, keypoints, shape)
         elif category == "jumpsuit":
@@ -393,8 +406,114 @@ class SmartMaskGenerator:
             if lower_pixels > upper_pixels * 1.15:
                 garment_region = self._lower_body_mask(parse_map, shape)
             else:
-                garment_region = self._upper_body_mask(parse_map, sleeve, keypoints, shape)
+                garment_region = self._upper_body_mask(
+                    parse_map, sleeve, keypoints, shape, garment_attrs
+                )
         return garment_region
+
+    def _hem_target_y(self, keypoints, shape, attrs) -> int:
+        """Y coordinate the target garment hem should reach (pose-based)."""
+        h, w = shape
+        length = (attrs or {}).get("length", "unknown")
+        category = (attrs or {}).get("category", "unknown")
+        # COCO: 5/6 shoulders, 11/12 hips, 13/14 knees, 15/16 ankles
+        shoulder_ys, hip_ys, knee_ys, ankle_ys = [], [], [], []
+        if keypoints is not None and len(keypoints) >= 13:
+            for i in (5, 6):
+                if keypoints[i][1] > 0:
+                    shoulder_ys.append(float(keypoints[i][1]))
+            for i in (11, 12):
+                if len(keypoints) > i and keypoints[i][1] > 0:
+                    hip_ys.append(float(keypoints[i][1]))
+            for i in (13, 14):
+                if len(keypoints) > i and keypoints[i][1] > 0:
+                    knee_ys.append(float(keypoints[i][1]))
+            for i in (15, 16):
+                if len(keypoints) > i and keypoints[i][1] > 0:
+                    ankle_ys.append(float(keypoints[i][1]))
+        if not shoulder_ys:
+            return int(h * 0.62)
+        shoulder_y = float(np.mean(shoulder_ys))
+        hip_y = float(np.mean(hip_ys)) if hip_ys else shoulder_y + (h - shoulder_y) * 0.45
+        knee_y = float(np.mean(knee_ys)) if knee_ys else hip_y + (h - hip_y) * 0.45
+        ankle_y = float(np.mean(ankle_ys)) if ankle_ys else h - 1.0
+
+        # Fraction along shoulder→hip (or beyond).
+        if length == "crop":
+            t, a, b = 0.35, shoulder_y, hip_y
+        elif length == "waist":
+            t, a, b = 0.70, shoulder_y, hip_y
+        elif length in {"hip", "unknown"}:
+            t, a, b = 1.05, shoulder_y, hip_y  # slightly past hip for jackets
+        elif length == "knee":
+            t, a, b = 0.95, shoulder_y, knee_y
+        else:  # full
+            t, a, b = 0.90, shoulder_y, ankle_y
+        if category in self.outerwear and length in {"unknown", "waist", "crop", "hip"}:
+            t, a, b = 1.08, shoulder_y, hip_y
+        y = int(a + t * (b - a))
+        return int(np.clip(y, int(shoulder_y) + 8, h - 1))
+
+    def _extend_hem_to_garment_length(
+        self, torso_seed, parse_map, keypoints, attrs, shape
+    ):
+        """Grow editable torso down to the TARGET garment hem.
+
+        Person may wear a short tee while the product is a hip-length jacket —
+        without this, IDM only paints the tee region and the try-on looks tiny.
+        """
+        h, w = shape
+        if attrs.get("category") in self.lower_categories:
+            return torso_seed
+        if np.count_nonzero(torso_seed) == 0:
+            return torso_seed
+        target_y = self._hem_target_y(keypoints, shape, attrs)
+        ys = np.where(torso_seed > 0)[0]
+        if len(ys) == 0:
+            return torso_seed
+        current_hem = int(ys.max())
+        if target_y <= current_hem + 4:
+            return torso_seed
+
+        xs = np.where(torso_seed > 0)[1]
+        x1, x2 = int(xs.min()), int(xs.max())
+        # Slight lateral taper toward the hips.
+        mid = 0.5 * (x1 + x2)
+        half = 0.5 * (x2 - x1)
+        if keypoints is not None and len(keypoints) >= 13:
+            hips = [keypoints[i] for i in (11, 12) if keypoints[i][0] > 0]
+            if len(hips) == 2:
+                mid = 0.5 * (float(hips[0][0]) + float(hips[1][0]))
+                half = max(half * 0.85, 0.55 * abs(float(hips[1][0]) - float(hips[0][0])))
+
+        extension = np.zeros((h, w), dtype=np.uint8)
+        for y in range(current_hem, target_y + 1):
+            t = float(y - current_hem) / max(float(target_y - current_hem), 1.0)
+            hw = half * (1.0 - 0.08 * t)
+            xa = int(max(0, mid - hw))
+            xb = int(min(w - 1, mid + hw))
+            extension[y, xa : xb + 1] = 255
+
+        body = (parse_map != 0).astype(np.uint8) * 255
+        pants = ((parse_map == 9) | (parse_map == 12)).astype(np.uint8) * 255
+        if attrs.get("category") in self.outerwear:
+            # Jackets sit over the waistband — don't hard-block the top of pants.
+            pants = cv2.erode(
+                pants, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)), 2
+            )
+        # Dilate person so short midriff gaps (tee → pants) stay fillable.
+        k = 31 if attrs.get("category") in self.outerwear else 15
+        near_body = cv2.dilate(
+            body, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)), 1
+        )
+        extension = cv2.bitwise_and(extension, near_body)
+        extension = cv2.bitwise_and(extension, cv2.bitwise_not(pants))
+        out = cv2.bitwise_or(torso_seed, extension)
+        log(
+            f"  Hem extend: y {current_hem}→{target_y} "
+            f"(+{np.count_nonzero(extension)} px) length={attrs.get('length')}"
+        )
+        return out
 
     def _sleeve_arm_editable(self, parse_map, sleeve, keypoints, shape):
         """Arm pixels for garment sleeve length (pose corridor fills short-sleeve gaps)."""
@@ -433,14 +552,18 @@ class SmartMaskGenerator:
             out = cv2.bitwise_or(out, corridor)
         return ((out > 0).astype(np.uint8) * 255)
 
-    def _upper_body_mask(self, parse_map, sleeve, keypoints, shape):
+    def _upper_body_mask(self, parse_map, sleeve, keypoints, shape, garment_attrs=None):
         h, w = shape
+        garment_attrs = garment_attrs or {}
         upper_clothes = (parse_map == 5).astype(np.uint8) * 255
         dress_region = (parse_map == 6).astype(np.uint8) * 255
         coat_region = (parse_map == 7).astype(np.uint8) * 255
         torso_seed = cv2.bitwise_or(upper_clothes, cv2.bitwise_or(dress_region, coat_region))
         # Slight expand so shoulder/collar pixels aren't left unmapped.
         torso_seed = cv2.dilate(torso_seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), 1)
+        torso_seed = self._extend_hem_to_garment_length(
+            torso_seed, parse_map, keypoints, garment_attrs, shape
+        )
         mask = cv2.bitwise_or(torso_seed, self._sleeve_arm_editable(parse_map, sleeve, keypoints, shape))
         mask = self._retain_connected_garment_components(mask, torso_seed, keypoints, shape)
         return ((mask > 0).astype(np.uint8) * 255)
@@ -480,11 +603,16 @@ class SmartMaskGenerator:
             clear = cv2.bitwise_or(clear, cv2.bitwise_and(distal, old_cloth))
         return clear
 
-    def _outerwear_mask(self, parse_map, sleeve, keypoints, shape):
+    def _outerwear_mask(self, parse_map, sleeve, keypoints, shape, garment_attrs=None):
+        garment_attrs = dict(garment_attrs or {})
+        garment_attrs.setdefault("category", "jacket")
         coat = (parse_map == 7).astype(np.uint8) * 255
         upper = (parse_map == 5).astype(np.uint8) * 255
         torso_seed = cv2.bitwise_or(coat, upper)
         torso_seed = cv2.dilate(torso_seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), 1)
+        torso_seed = self._extend_hem_to_garment_length(
+            torso_seed, parse_map, keypoints, garment_attrs, shape
+        )
         # Outerwear defaults to full sleeve when unknown.
         if sleeve in {"", "unknown", "none"}:
             sleeve = "full"
@@ -570,68 +698,97 @@ class SmartMaskGenerator:
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         return cv2.morphologyEx(skin_mask, cv2.MORPH_OPEN, kernel)
 
-    def _full_neck_editable_mask(self, image, parse_map, face_data, keypoints, shape):
-        """Complete chin→shoulder neck corridor — always EDITABLE, never preserved.
+    def _garment_shaped_neck_mask(
+        self, image, parse_map, face_data, keypoints, attrs, shape
+    ):
+        """Editable neck corridor shaped like the TARGET garment neckline.
 
-        The previous version gated by skin evidence and used a narrow trapezoid
-        (~20% of shoulder span). That left the old collar/neck visible. This
-        version covers the full shoulder span and does NOT shrink by skin match.
+        high/turtle → tall stand-up collar band under the chin
+        round       → shallow crew opening
+        v_neck      → deeper triangular chest opening
+        collar      → wider lapel-style band
+        Never preserves the person's old tee neck.
         """
         h, w = shape
         neck = np.zeros((h, w), dtype=np.uint8)
-
         if keypoints is None or len(keypoints) < 7:
             return neck
 
-        ls = keypoints[5]
-        rs = keypoints[6]
+        ls, rs = keypoints[5], keypoints[6]
         if ls[0] <= 0 or rs[0] <= 0:
             return neck
 
         bbox = face_data.get("bbox", [0, 0, 0, 0]) if face_data else [0, 0, 0, 0]
         x1, y1, x2, y2 = [int(v) for v in bbox]
-        face_bottom = max(y2, 0)
-        if face_bottom <= 0:
-            face_bottom = int(min(ls[1], rs[1]) * 0.72)
-        # Start slightly above the chin so the collar root is covered.
-        face_bottom = max(0, face_bottom - max(4, h // 100))
+        chin_y = max(y2, 0)
+        if chin_y <= 0:
+            chin_y = int(min(ls[1], rs[1]) * 0.72)
 
         shoulder_y = int(max(ls[1], rs[1]))
-        # Extend a bit below the shoulders so high/crew collars are fully covered.
-        shoulder_y = min(h - 1, shoulder_y + max(8, h // 50))
-        if shoulder_y <= face_bottom:
-            shoulder_y = face_bottom + max(12, h // 40)
-
         shoulder_span = max(1.0, abs(float(rs[0]) - float(ls[0])))
         center_x = (float(ls[0]) + float(rs[0])) * 0.5
-        # Full shoulder width at the base; face-width at the top.
         face_width = float(max(0, x2 - x1))
-        top_half_width = max(8.0, (face_width * 0.45) if face_width > 0 else shoulder_span * 0.22)
-        bottom_half_width = max(top_half_width * 1.4, shoulder_span * 0.52)
+        neck_type = (attrs or {}).get("neck", "round")
 
-        poly = np.array([
-            [int(max(0, center_x - top_half_width)), face_bottom],
-            [int(min(w - 1, center_x + top_half_width)), face_bottom],
-            [int(min(w - 1, center_x + bottom_half_width)), shoulder_y],
-            [int(max(0, center_x - bottom_half_width)), shoulder_y],
-        ], dtype=np.int32)
+        # Vertical extent & widths depend on garment neck shape.
+        if neck_type in {"high", "turtle", "mock"}:
+            top_y = max(0, chin_y - max(6, h // 80))
+            bottom_y = min(h - 1, shoulder_y + max(10, h // 45))
+            top_hw = max(6.0, (face_width * 0.28) if face_width else shoulder_span * 0.14)
+            bot_hw = max(top_hw * 1.25, shoulder_span * 0.38)
+        elif neck_type == "v_neck":
+            top_y = max(0, chin_y - max(2, h // 120))
+            bottom_y = min(h - 1, shoulder_y + max(int(shoulder_span * 0.35), h // 20))
+            top_hw = max(5.0, (face_width * 0.22) if face_width else shoulder_span * 0.10)
+            bot_hw = max(top_hw * 1.1, shoulder_span * 0.22)
+        elif neck_type == "collar":
+            top_y = max(0, chin_y - max(4, h // 100))
+            bottom_y = min(h - 1, shoulder_y + max(14, h // 40))
+            top_hw = max(8.0, (face_width * 0.40) if face_width else shoulder_span * 0.20)
+            bot_hw = max(top_hw * 1.5, shoulder_span * 0.55)
+        else:  # round / scoop / boat / unknown
+            top_y = max(0, chin_y - max(2, h // 140))
+            bottom_y = min(h - 1, shoulder_y + max(6, h // 55))
+            top_hw = max(8.0, (face_width * 0.38) if face_width else shoulder_span * 0.18)
+            bot_hw = max(top_hw * 1.35, shoulder_span * 0.48)
+
+        if bottom_y <= top_y:
+            bottom_y = top_y + max(12, h // 40)
+
+        if neck_type == "v_neck":
+            # Triangle pointing down into the chest.
+            poly = np.array([
+                [int(max(0, center_x - top_hw)), top_y],
+                [int(min(w - 1, center_x + top_hw)), top_y],
+                [int(center_x), bottom_y],
+            ], dtype=np.int32)
+        else:
+            poly = np.array([
+                [int(max(0, center_x - top_hw)), top_y],
+                [int(min(w - 1, center_x + top_hw)), top_y],
+                [int(min(w - 1, center_x + bot_hw)), bottom_y],
+                [int(max(0, center_x - bot_hw)), bottom_y],
+            ], dtype=np.int32)
         cv2.fillPoly(neck, [poly], 255)
 
-        # Also include any upper-clothes / coat pixels in the collar band —
-        # SCHP often labels the old neckline as upper_clothes.
         collar_band = np.zeros((h, w), dtype=np.uint8)
-        collar_band[face_bottom:shoulder_y, :] = 255
+        collar_band[top_y:bottom_y, :] = 255
         clothes = ((parse_map == 5) | (parse_map == 6) | (parse_map == 7)).astype(np.uint8) * 255
         neck = cv2.bitwise_or(neck, cv2.bitwise_and(clothes, collar_band))
-
-        # Light dilate so the entire old collar fringe is editable.
+        dil = 13 if neck_type in {"high", "turtle", "mock", "collar"} else 9
         neck = cv2.dilate(
-            neck, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)), 1
+            neck, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil, dil)), 1
         )
         return ((neck > 0).astype(np.uint8) * 255)
 
+    def _full_neck_editable_mask(self, image, parse_map, face_data, keypoints, shape):
+        """Backward-compatible alias — high-collar shaped neck."""
+        return self._garment_shaped_neck_mask(
+            image, parse_map, face_data, keypoints, {"neck": "high"}, shape
+        )
+
     def _neck_protection_mask(self, image, parse_map, face_data, keypoints, shape):
-        """Deprecated alias — neck is never protected; returns full editable neck."""
+        """Deprecated alias — neck is never protected."""
         return self._full_neck_editable_mask(
             image, parse_map, face_data, keypoints, shape
         )

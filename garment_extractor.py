@@ -488,20 +488,38 @@ class GarmentAttributeExtractor:
             return "unknown"
         x1, y1, x2, y2 = bbox
         crop = (mask[y1 : y2 + 1, x1 : x2 + 1] > 0).astype(np.uint8) * 255
+        ch, cw = crop.shape
         top_edge = self._top_edge_profile(crop)
-        valid = top_edge[top_edge < crop.shape[0]]
-        if len(valid) < max(8, crop.shape[1] // 6):
+        valid = top_edge[top_edge < ch]
+        if len(valid) < max(8, cw // 6):
             return "unknown"
 
-        center_start = crop.shape[1] // 3
-        center_end = crop.shape[1] - crop.shape[1] // 3
+        center_start = cw // 3
+        center_end = cw - cw // 3
         center_profile = top_edge[center_start:center_end]
-        center_profile = center_profile[center_profile < crop.shape[0]]
+        center_profile = center_profile[center_profile < ch]
         if len(center_profile) == 0:
             return "unknown"
 
         depth = features.get("neck_depth", 0.0)
-        center_span = float(len(center_profile)) / max(float(crop.shape[1]), 1.0)
+        center_span = float(len(center_profile)) / max(float(cw), 1.0)
+
+        # Stand-up / mock collar: garment mask rises above the shoulder line
+        # (widest row in the upper third) by a clear vertical band.
+        upper = crop[: max(1, ch // 3), :]
+        row_widths = np.count_nonzero(upper, axis=1).astype(np.float32)
+        if row_widths.max() > 0:
+            shoulder_row = int(np.argmax(row_widths))
+            collar_top = int(np.min(center_profile))
+            rise = float(shoulder_row - collar_top) / max(float(ch), 1.0)
+            # Closed high collar also has a relatively narrow top opening.
+            top_band = crop[collar_top : collar_top + max(2, ch // 25), :]
+            top_width = float(np.count_nonzero(top_band)) / max(
+                float(top_band.size), 1.0
+            )
+            if rise >= 0.06 and top_width < 0.55:
+                return "high"
+
         if depth > 0.17:
             return "v_neck"
         if depth < 0.05 and center_span < 0.22:
@@ -646,16 +664,55 @@ class GarmentAttributeExtractor:
             attributes = self._parse_caption(caption)
             attributes["caption"] = caption
             attributes["confidence"] = "high"
+            shape_attrs = self._fallback_attributes(image, mask)
             # Florence often omits sleeve words ("bomber jacket") — fill from shape.
             if attributes.get("sleeve") in {None, "", "unknown"}:
-                shape_attrs = self._fallback_attributes(image, mask)
                 attributes["sleeve"] = shape_attrs.get("sleeve", "unknown")
                 attributes["sleeve_source"] = "shape_fallback"
             attributes = self._apply_category_sleeve_priors(attributes, caption)
+            attributes = self._reconcile_neck_with_geometry(
+                attributes, shape_attrs, caption
+            )
+            if attributes.get("length") in {None, "", "unknown"}:
+                attributes["length"] = shape_attrs.get("length", "unknown")
             return attributes
         except Exception as exc:
             log(f"Florence-2 inference failed: {exc}")
             return self._fallback_attributes(image, mask)
+
+    def _reconcile_neck_with_geometry(
+        self,
+        attributes: Dict[str, Any],
+        shape_attrs: Dict[str, Any],
+        caption: str = "",
+    ) -> Dict[str, Any]:
+        """Prefer the product garment's actual collar shape over a weak caption.
+
+        Florence often calls a stand-up puffer collar "round". Geometry +
+        outerwear priors correct that so Stage 3 / IDM follow the garment neck.
+        """
+        cat = (attributes.get("category") or "").lower()
+        neck = (attributes.get("neck") or "unknown").lower()
+        geo_neck = (shape_attrs.get("neck") or "unknown").lower()
+        text = f"{caption} {cat}".lower()
+        high_cues = (
+            "stand-up", "standup", "stand up", "mock", "funnel", "turtle",
+            "high neck", "puffer", "quilted", "bomber", "parka", "hoodie",
+        )
+        open_cues = ("v-neck", "v neck", "scoop", "boat neck", "deep neck")
+
+        if any(c in text for c in high_cues) or geo_neck in {"high", "turtle", "collar"}:
+            if neck in {"", "unknown", "none", "round"} and not any(c in text for c in open_cues):
+                attributes["neck"] = "high" if geo_neck != "collar" else geo_neck
+                attributes["neck_source"] = "geometry_or_caption_prior"
+        elif cat in {"jacket", "coat", "hoodie"} and neck in {"", "unknown", "none", "round"}:
+            # Outerwear default: garment defines a closed/high collar, not a tee neck.
+            attributes["neck"] = "high"
+            attributes["neck_source"] = "outerwear_prior"
+        elif neck in {"", "unknown", "none"} and geo_neck not in {"", "unknown"}:
+            attributes["neck"] = geo_neck
+            attributes["neck_source"] = "shape_fallback"
+        return attributes
 
     def _apply_category_sleeve_priors(self, attributes: Dict[str, Any], caption: str = "") -> Dict[str, Any]:
         """Bomber/varsity/hoodie/coat → full sleeve when caption doesn't say short."""
@@ -757,24 +814,38 @@ class GarmentAttributeExtractor:
                     break
 
         neck = "unknown"
+        # Order matters: more specific high-collar cues before generic "collar"/"round".
         neck_aliases = {
+            "stand-up collar": "high",
+            "standup collar": "high",
+            "stand up collar": "high",
+            "standing collar": "high",
+            "ribbed collar": "high",
+            "mock neck": "high",
+            "mock-neck": "high",
+            "funnel neck": "high",
+            "high neck": "high",
+            "high-neck": "high",
+            "turtleneck": "turtle",
+            "turtle neck": "turtle",
+            "puffer": "high",
+            "quilted": "high",
+            "bomber": "high",
+            "varsity": "high",
+            "hoodie": "high",
+            "parka": "high",
             "crew neck": "round",
             "round neck": "round",
             "crewneck": "round",
             "v-neck": "v_neck",
             "v neck": "v_neck",
             "collared": "collar",
+            "lapel": "collar",
+            "shirt collar": "collar",
             "collar": "collar",
-            "turtleneck": "turtle",
-            "high neck": "high",
-            "mock neck": "high",
-            "funnel neck": "high",
             "scoop neck": "scoop",
             "boat neck": "boat",
             "halter": "halter",
-            "bomber": "high",
-            "varsity": "high",
-            "hoodie": "high",
         }
         for alias, normalized in neck_aliases.items():
             if alias in caption_lower:

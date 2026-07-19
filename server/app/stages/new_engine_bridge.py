@@ -209,14 +209,27 @@ def collect_new_engine_outputs(
             ((darr > 127) * 255).astype(np.uint8), mode="L"
         )
 
-    # Mirror NEW_ENGINE mask_generator priors for analysis display.
+    # Mirror NEW_ENGINE mask_generator priors for analysis display + prompts.
     cat = (attrs.get("category") or attrs.get("garment_category") or "unknown").lower()
     sleeve = (attrs.get("sleeve") or "unknown").lower()
     if sleeve in {"", "unknown", "none"} and cat in {"jacket", "coat", "hoodie", "sweater"}:
         sleeve = "full"
     neck = attrs.get("neck")
-    if cat in {"jacket", "coat", "hoodie", "sweater"} and neck in {None, "", "unknown", "round"}:
+    if cat in {"jacket", "coat", "hoodie", "sweater"} and neck in {
+        None, "", "unknown", "round", "collar"
+    }:
         neck = "high"
+    length = (attrs.get("length") or "unknown").lower()
+    if cat in {"jacket", "coat", "hoodie"} and length in {
+        "", "unknown", "none", "crop", "waist"
+    }:
+        length = "hip"
+    # Persist normalized attrs so Stage-2 UI / IDM prompts show garment truth.
+    attrs = dict(attrs)
+    attrs["category"] = cat
+    attrs["sleeve"] = sleeve
+    attrs["neck"] = neck
+    attrs["length"] = length
 
     analysis = {
         "engine": "NEW_ENGINE",
@@ -227,7 +240,7 @@ def collect_new_engine_outputs(
         "garment_category": cat,
         "sleeve": sleeve,
         "neck": neck,
-        "length": attrs.get("length"),
+        "length": length,
         "attributes": attrs,
         "duration_ms": round(elapsed_ms, 1),
         "notes": [

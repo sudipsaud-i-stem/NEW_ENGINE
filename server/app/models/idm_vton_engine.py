@@ -324,14 +324,17 @@ class IDMVTONEngine:
         prompt = (
             "model is wearing one single " + garment_des
             + ", faithfully preserving the garment's exact color, fabric texture, "
-            "print, artwork, embroidery, text and logo placement"
+            "print, artwork, embroidery, text and logo placement, "
+            "exact product neckline/collar shape, correct full garment length and fit"
         )
         negative_prompt = (
             "monochrome, lowres, bad anatomy, worst quality, low quality, "
             "blurry, distorted, deformed, ashy skin, wrong skin tone, tattoo, "
             "body art, ink on skin, layered clothing, undershirt, duplicate garment, "
             "double collar, extra collar, double hem, extra hem, duplicate sleeves, "
-            "invented logo, altered logo, misplaced print, warped text"
+            "invented logo, altered logo, misplaced print, warped text, "
+            "cropped jacket, tiny garment, short hem, wrong neckline, "
+            "crew neck on high collar garment, exposed midriff under jacket"
         )
         garment_des_lower = garment_des.lower()
         if any(cue in garment_des_lower for cue in ("short sleeve", "half sleeve", "sleeveless")):

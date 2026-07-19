@@ -167,9 +167,34 @@ class VTONPipeline:
             return garment
 
     def _prepare_garment(self, garment: Image.Image, target_w: int, target_h: int) -> Image.Image:
-        """Letterbox the complete garment without cropping sleeves or hems."""
+        """Tight-crop then letterbox so the product fills ~92% of the VTON frame.
+
+        A small floating garment on a huge gray canvas makes IDM paint a
+        tiny try-on. Crop empty padding first, then scale up with a thin margin.
+        """
+        arr = np.array(garment.convert("RGB"))
+        # Non-neutral pixels = garment (gray 128 canvas / white studio bg).
+        diff = np.abs(arr.astype(np.int16) - 128).max(axis=2)
+        content = diff > 12
+        if not content.any():
+            gray = arr.mean(axis=2)
+            content = (gray < 245) & (gray > 10)
+        if content.any():
+            ys, xs = np.where(content)
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            pad = max(4, int(0.02 * max(y1 - y0, x1 - x0)))
+            y0, x0 = max(0, y0 - pad), max(0, x0 - pad)
+            y1, x1 = min(arr.shape[0], y1 + pad), min(arr.shape[1], x1 + pad)
+            garment = Image.fromarray(arr[y0:y1, x0:x1])
+
         gw, gh = garment.size
-        scale = min(target_w / max(gw, 1), target_h / max(gh, 1))
+        # Fill most of the frame (small margin) — never crop the product.
+        margin = 0.04
+        scale = min(
+            (target_w * (1.0 - margin)) / max(gw, 1),
+            (target_h * (1.0 - margin)) / max(gh, 1),
+        )
         nw = max(1, int(round(gw * scale)))
         nh = max(1, int(round(gh * scale)))
         resized = garment.resize((nw, nh), Image.LANCZOS)
@@ -209,7 +234,7 @@ class VTONPipeline:
     def _record_stage(
         self,
         stages: list,
-        stage_num: int,
+        stage_num,  # int or float (e.g. 5.1)
         name: str,
         status: str,
         analysis: str,
@@ -721,9 +746,15 @@ class VTONPipeline:
             idm_garment_description = (garment_description or "").strip()
             if not idm_garment_description:
                 idm_garment_description = (ne_attrs.get("caption") or "").strip()
+            # Prefer bridge-normalized neck/sleeve (outerwear → high collar).
+            ne_analysis = ne.get("analysis") or {}
+            neck_for_prompt = ne_analysis.get("neck") or ne_attrs.get("neck")
+            sleeve_for_prompt = ne_analysis.get("sleeve") or ne_attrs.get("sleeve")
+            length_for_prompt = ne_analysis.get("length") or ne_attrs.get("length")
             description_parts = [
-                ne_attrs.get("sleeve"),
-                ne_attrs.get("neck"),
+                sleeve_for_prompt,
+                neck_for_prompt,
+                length_for_prompt,
                 ne_attrs.get("category"),
             ]
             attribute_description = " ".join(
@@ -731,6 +762,16 @@ class VTONPipeline:
                 for part in description_parts
                 if part and str(part).lower() not in {"unknown", "none"}
             )
+            neck_l = str(neck_for_prompt or "").lower()
+            neck_shape_cue = {
+                "high": "with the garment's exact high stand-up collar",
+                "turtle": "with the garment's exact turtleneck collar",
+                "mock": "with the garment's exact mock-neck collar",
+                "v_neck": "with the garment's exact V-neckline",
+                "collar": "with the garment's exact shirt collar",
+                "round": "with the garment's exact round crew neckline",
+                "scoop": "with the garment's exact scoop neckline",
+            }.get(neck_l, "matching the product garment neckline exactly")
             # Florence captions often omit sleeve length. Always put the
             # structured sleeve/neck attributes first so IDM receives them.
             if attribute_description:
@@ -741,6 +782,10 @@ class VTONPipeline:
                 )
             if not idm_garment_description:
                 idm_garment_description = "upper body garment"
+            idm_garment_description = (
+                f"{idm_garment_description}, {neck_shape_cue}, "
+                "full natural garment size covering the torso to the correct hem"
+            ).strip(", ")
             analysis_bundle["garment_description"] = idm_garment_description
 
             # Record as stages 1, 2, 3 for the test1 timeline.
@@ -973,19 +1018,35 @@ class VTONPipeline:
                     job_id=job_id,
                 )
 
-                _progress("Stage 6/7: Restore original size")
+                # Stage 5.1 — always resize the composite back to the source
+                # person resolution (no upscaler, just Lanczos).
+                _progress("Stage 5.1/7: Resize to original size")
                 t0 = time.time()
-                sr_result = (
-                    tryon_result.resize(original_size, Image.LANCZOS)
-                    if tryon_result.size != original_size
-                    else tryon_result
+                if tryon_result.size != original_size:
+                    tryon_result = tryon_result.resize(original_size, Image.LANCZOS)
+                stage51_path = self._save_stage_image(
+                    tryon_result,
+                    stage_dir,
+                    f"stage_5_1_resize_original_attempt_{attempt + 1}.png",
                 )
+                self._record_stage(
+                    stages, 5.1, "ResizeToOriginal", "success",
+                    f"Lanczos resize to original {original_size[0]}x{original_size[1]}",
+                    (time.time() - t0) * 1000,
+                    stage51_path,
+                    {"original_size": list(original_size), "stage": "5.1"},
+                    job_id=job_id,
+                )
+
+                _progress("Stage 6/7: Finalize output size")
+                t0 = time.time()
+                sr_result = tryon_result
                 sr_path = self._save_stage_image(
                     sr_result, stage_dir, f"stage_6_upscale_attempt_{attempt + 1}.png"
                 )
                 self._record_stage(
-                    stages, 6, "Resize", "success",
-                    f"Lanczos to original {original_size[0]}x{original_size[1]}",
+                    stages, 6, "OutputReady", "success",
+                    f"Output at original {original_size[0]}x{original_size[1]}",
                     (time.time() - t0) * 1000,
                     sr_path,
                     {"original_size": list(original_size)},
