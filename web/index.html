@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Human Mask Pipeline — Debug Viewer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,500;6..72,650&family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">HM</span>
+        <div>
+          <strong>VTON Prep</strong>
+          <p>Parse · Occlude · Leakage Edit</p>
+        </div>
+      </div>
+
+      <section class="panel">
+        <h2>Runs</h2>
+        <div id="run-list" class="run-list"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Run new image</h2>
+        <form id="run-form" class="run-form">
+          <label class="file-label">
+            <input type="file" id="image-input" accept="image/*" />
+            <span>Upload image</span>
+          </label>
+          <select id="sample-select">
+            <option value="">Or pick sample…</option>
+          </select>
+          <select id="category-select">
+            <option value="tops">Category: tops</option>
+            <option value="bottoms">Category: bottoms</option>
+            <option value="one-pieces">Category: one-pieces</option>
+          </select>
+          <label class="check">
+            <input type="checkbox" id="disable-sam2" />
+            Disable SAM2
+          </label>
+          <label class="check">
+            <input type="checkbox" id="disable-florence" />
+            Disable Florence-2
+          </label>
+          <label class="check">
+            <input type="checkbox" id="enable-occluders" />
+            Enable occluders (load DINO briefly, then unload — slower first stage)
+          </label>
+          <p id="gpu-status" class="job-status">Detecting GPU…</p>
+          <button type="submit" id="run-btn">Run VTON prep (GPU)</button>
+          <button type="button" id="reset-btn" class="ghost" style="width:100%;margin-top:0.35rem;color:#f3ece0;border-color:#6b6254">Reset stuck job</button>
+        </form>
+        <p id="job-status" class="job-status">Idle</p>
+      </section>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="run-title">Select a run</h1>
+          <p id="run-subtitle">Step-through every pipeline artifact for accuracy debugging.</p>
+        </div>
+        <div class="step-nav">
+          <button type="button" id="prev-step" class="ghost">← Prev</button>
+          <span id="step-indicator">0 / 0</span>
+          <button type="button" id="next-step" class="ghost">Next →</button>
+        </div>
+      </header>
+
+      <section id="metrics" class="metrics empty">
+        <div class="metric"><span>Initial leakage</span><strong id="m-initial">—</strong></div>
+        <div class="metric"><span>Final leakage</span><strong id="m-final">—</strong></div>
+        <div class="metric"><span>Delta (↓ better)</span><strong id="m-delta">—</strong></div>
+        <div class="metric"><span>Neck continuity</span><strong id="m-neck">—</strong></div>
+        <div class="metric"><span>Improved</span><strong id="m-improved">—</strong></div>
+        <div class="metric"><span>FG ratio Δ</span><strong id="m-fg">—</strong></div>
+      </section>
+
+      <nav id="stage-tabs" class="stage-tabs"></nav>
+
+      <section id="stage-view" class="stage-view">
+        <div class="empty-state">
+          <h2>No run loaded</h2>
+          <p>Pick a finished run on the left, or upload an image to process.</p>
+        </div>
+      </section>
+
+      <section id="classes-section" class="classes-section hidden">
+        <h2>Per-class masks</h2>
+        <div id="class-grid" class="class-grid"></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+    <button type="button" class="lightbox-close" id="lightbox-close">×</button>
+    <img id="lightbox-img" alt="Expanded preview" />
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
